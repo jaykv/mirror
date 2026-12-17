@@ -976,7 +976,7 @@ def build_source_archive(src, upstream_tag, version, out_dir):
             raise MirrorError(f"fetched {gtag} is {got}, remote advertises {commit}")
         annotated = _git(["cat-file", "-t", f"refs/tags/{gtag}"], cwd=work).strip() == "tag"
         name = safe_name(f"{src['name']}-{gtag}-source.tar.gz")
-        dest = os.path.join(out_dir, name)
+        dest = os.path.abspath(os.path.join(out_dir, name))
         _git(["archive", "--format=tar.gz", f"--prefix={src['name']}-{gtag}/", "-o", dest, commit], cwd=work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
