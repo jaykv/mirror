@@ -1,0 +1,101 @@
+# mirror
+
+Mirrors desktop app builds that vendors host outside GitHub onto GitHub
+releases, with SHA-256 sums, a manifest and signature checks for every file.
+
+A daily workflow ([`.github/workflows/mirror.yml`](.github/workflows/mirror.yml))
+checks each vendor's own feed. When a new upstream build appears it downloads
+every platform's file, verifies it, and publishes one release per product:
+
+| product | tag | upstream source |
+|---|---|---|
+| Hermes Agent Desktop (NousResearch) | `hermes-YYMMDD` | `hermes-assets.nousresearch.com/releases/stable/index.html` and the channel feeds beside it |
+| Claude Desktop (Anthropic) | `claude-desktop-YYMMDD` | `api.anthropic.com/api/desktop/<platform>/<arch>/<format>/latest` (macOS, Windows) and the signed apt repo `downloads.claude.ai/claude-desktop/apt/stable` (Linux) |
+| Codex / ChatGPT Desktop (OpenAI) | `codex-desktop-YYMMDD` | Sparkle appcast `persistent.oaistatic.com/codex-app-prod/appcast.xml`, the `latest` DMG/MSIX/deb/rpm links on the same host, and the signed Arch repo there |
+
+`YYMMDD` is the UTC date of the run. A second new build on the same day gets
+`-2`, `-3`, … appended. If nothing changed upstream, no release is created, so
+re-running the workflow is always safe.
+
+Each release contains the vendor files (renamed to include version, platform
+and arch where the upstream name does not), any detached `.sig` files,
+`SHA256SUMS`, and `manifest.json` with the source URL, version, size, SHA-256,
+SHA-512, fetch time and every verification result per file.
+
+## What gets verified
+
+Nothing downloaded is ever executed. A product's release is only created when
+every file passes; any failure stops that product (fail closed) without
+affecting the others, and the run goes red.
+
+| check | where |
+|---|---|
+| https only, host must be in `allowed_hosts` on every redirect hop | all downloads |
+| size equals the vendor-declared size (appcast, apt `Packages`, updater feed) | where declared |
+| SHA-256 from the GPG-signed apt `InRelease` → `Packages` chain, signing key pinned by fingerprint `31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE` (published in Anthropic's docs) | Claude `.deb` |
+| GPG detached signature, key pinned by fingerprint `3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4` (from OpenAI's own `install-arch.sh`) | Codex Arch packages |
+| Sparkle EdDSA signature (`sparkle:edSignature`) against the app's `SUPublicEDKey` | Codex macOS update zip |
+| SHA-512 from the electron-updater channel feed, when the feed exists | Hermes |
+| `codesign --verify --deep --strict`, notarization (`--check-notarization -R=notarized`), Team ID, on a macOS runner | every `.dmg` / `.zip` |
+| `Get-AuthenticodeSignature` (falls back to `signtool verify /pa` for MSIX), signer subject, on a Windows runner | every `.exe` / `.msix` / `.msixbundle` |
+| the bytes published are the same bytes the macOS/Windows runner verified (SHA-256 match) | darwin / win32 files |
+| signer pinning: Apple Team ID, Windows signer subject and Sparkle key must match the previous release's `manifest.json` (or explicit pins in `config.json`); first release records them | darwin / win32 files |
+
+Codex's direct `.deb` and `.rpm` downloads have no vendor checksum or detached
+signature, so they are published with `"result": "unverified"` in the manifest
+(allowed by `allow_unverified_kinds` in the config). Remove those entries from
+`latest_files` if you'd rather not carry them.
+
+If a vendor changes its signing identity on purpose, the run fails at the
+signer-pin check. After checking the change, re-run with
+`accept_signer_change` ticked, or set the new value under `pins` in
+`mirror/config.json`.
+
+## Workflow security
+
+- No third-party actions at all. Each job fetches this repo at `GITHUB_SHA`
+  with plain `git` and the job token, so there is nothing to pin or replace.
+- `permissions: {}` at the top; only `contents: read` for planning and
+  verification, and `contents: write` only in the publish job.
+- No secrets besides the built-in `GITHUB_TOKEN`.
+- Inputs and job outputs reach shell steps only through environment
+  variables, never by `${{ }}` interpolation into scripts.
+- Releases are created as drafts and only made public after every file has
+  uploaded; a failed upload deletes the draft.
+- Recommended repo settings: turn on **immutable releases** (Settings →
+  General → Releases) so published assets can't be swapped later, and keep
+  Actions allowed to run only workflows from this repo.
+
+## Licensing and public repos
+
+- **Hermes**: MIT licensed (`NousResearch/hermes-agent`), so a public mirror
+  is fine (keep the license and attribution).
+- **Claude Desktop**: proprietary. Anthropic's terms grant use rights only
+  and no right to redistribute the app.
+- **Codex / ChatGPT Desktop**: proprietary. OpenAI's Terms of Use say users
+  may not "modify, copy, lease, sell or distribute any of our Services".
+
+Because of that, `claude-desktop` and `codex-desktop` are marked
+`"redistribution": "proprietary"` in `mirror/config.json`, and the workflow
+refuses to publish them while this repository is public. To mirror them,
+either make the repo private, or set `"allow_public_redistribution": true`
+for that product if you've decided that's acceptable.
+
+## Running it
+
+- Scheduled daily at 06:17 UTC.
+- Manually: Actions → mirror → Run workflow. Options: `products`
+  (comma-separated), `force` (publish even if unchanged), `dry_run`
+  (download and verify, no release), `accept_signer_change`.
+- Offline tests: `python3 -I tests/test_mirror.py` (needs `gpg` and `openssl`).
+
+Runner cost per new upstream build: one Linux job to plan, one macOS job and
+one Windows job to verify signatures, and one Linux publish job per product.
+Days with no new build use only the short planning job.
+
+## Adding a product
+
+Add an entry under `products` in `mirror/config.json`, add its download hosts
+to `allowed_hosts`, and, if its feed format is new, a resolver in
+`mirror/mirror.py` that returns the list of files with whatever
+vendor-declared sizes, hashes or signatures it can find.

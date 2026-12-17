@@ -1,0 +1,206 @@
+name: mirror
+
+# Daily: check each vendor's own feed, and when a new upstream build appears,
+# download it, verify it, and publish it as a GitHub release tagged
+# <product>-YYMMDD (UTC). Unchanged products are skipped, so re-runs never
+# create duplicate releases.
+#
+# Supply chain: this workflow uses no third-party actions at all (the repo is
+# fetched with plain git), so there is nothing to pin or to be swapped under us.
+# Downloaded files are never executed; they are only hashed, signature-checked
+# with the OS's own tools, and uploaded.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      products:
+        description: "Comma-separated products to check (blank = all): hermes,claude-desktop,codex-desktop"
+        required: false
+        default: ""
+      force:
+        description: "Publish even if upstream is unchanged"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Download and verify everything, but create no release"
+        type: boolean
+        default: false
+      accept_signer_change:
+        description: "Accept a changed Apple Team ID / Windows signer / Sparkle key (review first!)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
+      products: ${{ steps.plan.outputs.products }}
+      any: ${{ steps.plan.outputs.any }}
+      errors: ${{ steps.plan.outputs.errors }}
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Offline self-tests
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -W ignore src/tests/test_mirror.py
+      - name: Resolve upstream builds and compare with mirrored releases
+        id: plan
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_PRODUCTS: ${{ inputs.products }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(plan --repo "$GITHUB_REPOSITORY" --out plan.json --products "${IN_PRODUCTS:-}")
+          if [ "${IN_FORCE:-false}" = "true" ]; then args+=(--force); fi
+          python3 -I src/mirror/mirror.py "${args[@]}"
+
+  verify-macos:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.verify.outputs.result }}
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Verify Apple code signatures and notarization
+        id: verify
+        working-directory: ${{ runner.temp }}
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > plan.json
+          python3 -I src/mirror/mirror.py verify-platform --plan plan.json --platform darwin --work work --out verify.json
+
+  verify-windows:
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.verify.outputs.result }}
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Verify Authenticode / MSIX signatures
+        id: verify
+        working-directory: ${{ runner.temp }}
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > plan.json
+          python -I src/mirror/mirror.py verify-platform --plan plan.json --platform win32 --work work --out verify.json
+
+  publish:
+    needs: [plan, verify-macos, verify-windows]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.any == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        product: ${{ fromJSON(needs.plan.outputs.products) }}
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Download, verify and publish
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ matrix.product }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          MAC_JSON: ${{ needs.verify-macos.outputs.result }}
+          WIN_JSON: ${{ needs.verify-windows.outputs.result }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          IN_ACCEPT: ${{ inputs.accept_signer_change }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > plan.json
+          verified=()
+          if [ -n "${MAC_JSON:-}" ]; then printf '%s' "$MAC_JSON" > mac.json; verified+=(mac.json); fi
+          if [ -n "${WIN_JSON:-}" ]; then printf '%s' "$WIN_JSON" > win.json; verified+=(win.json); fi
+          args=(publish --plan plan.json --product "$PRODUCT" --work work)
+          if [ ${#verified[@]} -gt 0 ]; then args+=(--verified "${verified[@]}"); fi
+          if [ "${IN_DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          if [ "${IN_ACCEPT:-false}" = "true" ]; then args+=(--accept-signer-change); fi
+          python3 -I src/mirror/mirror.py "${args[@]}"
+
+  status:
+    needs: [plan, publish]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail the run if any product could not be checked or published
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PLAN_ERRORS: ${{ needs.plan.outputs.errors }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          echo "plan=$PLAN_RESULT errors=$PLAN_ERRORS publish=$PUBLISH_RESULT"
+          if [ "$PLAN_RESULT" != "success" ] || [ "$PLAN_ERRORS" = "true" ] || [ "$PUBLISH_RESULT" = "failure" ]; then
+            exit 1
+          fi

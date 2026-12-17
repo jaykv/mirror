@@ -1,0 +1,1131 @@
+#!/usr/bin/env python3
+"""Binary mirror: resolve vendor builds, verify them, publish GitHub releases.
+
+Subcommands (all run by .github/workflows/mirror.yml):
+
+  plan             Resolve every enabled product's current upstream builds from
+                   the vendor's own feeds, compare with the newest mirrored
+                   release, and write plan.json listing the products to publish.
+  verify-platform  On a macOS or Windows runner: download that platform's files
+                   from the plan, check the vendor code signature with the OS's
+                   own tools, and write the results (with SHA-256) to JSON.
+  publish          On Linux: download every file of one product, run all checks
+                   (size, feed hashes, apt/GPG, Sparkle EdDSA, the per-platform
+                   results above, signer pins), write SHA256SUMS and
+                   manifest.json, then create the GitHub release.
+
+Design rules: only https to hosts in config.allowed_hosts (checked on every
+redirect hop), nothing downloaded is ever executed, every failure is fatal for
+that product (fail closed), and releases are created as drafts and only
+published once every asset is uploaded.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from xml.etree import ElementTree
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ed25519_verify  # noqa: E402
+
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+MAX_TEXT_BYTES = 32 * 1024 * 1024
+CONFIG = {}
+
+
+class MirrorError(Exception):
+    pass
+
+
+def log(msg):
+    print(f"[mirror] {msg}", file=sys.stderr, flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_config(path):
+    global CONFIG
+    with open(path, "r", encoding="utf-8") as f:
+        CONFIG = json.load(f)
+    return CONFIG
+
+
+# --------------------------------------------------------------------------
+# Network: https only, allowlisted hosts on every hop
+# --------------------------------------------------------------------------
+
+def check_url(url):
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https":
+        raise MirrorError(f"refusing non-https URL: {url}")
+    host = (u.hostname or "").lower()
+    if host not in CONFIG["allowed_hosts"]:
+        raise MirrorError(f"refusing host not in allowlist: {host} ({url})")
+    if u.username or u.password or (u.port not in (None, 443)):
+        raise MirrorError(f"refusing URL with credentials or odd port: {url}")
+    return url
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_Redirects())
+
+
+def _request(url, method="GET", headers=None):
+    check_url(url)
+    h = {"User-Agent": CONFIG.get("user_agent", "binary-mirror/1.0")}
+    h.update(headers or {})
+    req = urllib.request.Request(url, method=method, headers=h)
+    last = None
+    for attempt in range(4):
+        try:
+            resp = _OPENER.open(req, timeout=120)
+            check_url(resp.geturl())
+            return resp
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 403, 410, 400):
+                raise
+            last = e
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            last = e
+        time.sleep(2 * (attempt + 1))
+    raise MirrorError(f"request failed after retries: {url}: {last}")
+
+
+def get_bytes(url, limit=MAX_TEXT_BYTES):
+    with _request(url) as r:
+        data = r.read(limit + 1)
+        if len(data) > limit:
+            raise MirrorError(f"response too large: {url}")
+        return data
+
+
+def get_text(url):
+    return get_bytes(url).decode("utf-8", errors="strict")
+
+
+def get_json(url):
+    return json.loads(get_bytes(url, 4 * 1024 * 1024))
+
+
+def head(url):
+    """Return final URL and a fingerprint of a 'latest' style URL."""
+    try:
+        r = _request(url, method="HEAD")
+    except urllib.error.HTTPError as e:
+        if e.code != 405:
+            raise
+        r = _request(url, headers={"Range": "bytes=0-0"})
+    with r:
+        hd = r.headers
+        fp = {
+            "final_url": r.geturl(),
+            "etag": hd.get("ETag"),
+            "last_modified": hd.get("Last-Modified"),
+            "content_length": hd.get("Content-Length") if r.status == 200 else None,
+            "content_md5": hd.get("Content-MD5"),
+        }
+    return fp
+
+
+def download(url, dest, expected_size=None):
+    """Stream to dest, hashing as we go. Never executes anything."""
+    maxb = int(CONFIG["max_asset_bytes"])
+    tmp = dest + ".part"
+    h256, h512, hmd5 = hashlib.sha256(), hashlib.sha512(), hashlib.md5()
+    n = 0
+    with _request(url) as r:
+        final_url = r.geturl()
+        clen = r.headers.get("Content-Length")
+        if clen is not None and int(clen) > maxb:
+            raise MirrorError(f"{url}: {clen} bytes exceeds max_asset_bytes")
+        with open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 20)
+                if not b:
+                    break
+                n += len(b)
+                if n > maxb:
+                    raise MirrorError(f"{url}: exceeds max_asset_bytes")
+                h256.update(b)
+                h512.update(b)
+                hmd5.update(b)
+                f.write(b)
+    if clen is not None and int(clen) != n:
+        raise MirrorError(f"{url}: truncated download ({n} of {clen} bytes)")
+    if expected_size is not None and int(expected_size) != n:
+        raise MirrorError(f"{url}: size {n} != vendor-declared {expected_size}")
+    os.replace(tmp, dest)
+    return {
+        "final_url": final_url,
+        "size": n,
+        "sha256": h256.hexdigest(),
+        "sha512": h512.hexdigest(),
+        "sha512_b64": base64.b64encode(h512.digest()).decode(),
+        "md5_b64": base64.b64encode(hmd5.digest()).decode(),
+    }
+
+
+def safe_name(name):
+    name = urllib.parse.unquote(name)
+    name = re.sub(r"[^A-Za-z0-9._+-]+", "-", name)
+    name = re.sub(r"-{2,}", "-", name).strip("-.")
+    if not name or name in (".", ".."):
+        raise MirrorError("empty asset name")
+    return name[:200]
+
+
+# --------------------------------------------------------------------------
+# GPG helpers (apt InRelease, Arch detached signatures)
+# --------------------------------------------------------------------------
+
+class GPG:
+    def __init__(self, key_bytes, fingerprint):
+        self.home = tempfile.mkdtemp(prefix="mirror-gnupg-")
+        os.chmod(self.home, 0o700)
+        self.fpr = fingerprint.replace(" ", "").upper()
+        keyfile = os.path.join(self.home, "key")
+        with open(keyfile, "wb") as f:
+            f.write(key_bytes)
+        out = self._run(["--with-colons", "--show-keys", keyfile]).stdout
+        primaries = [l.split(":")[9] for l in out.splitlines() if l.startswith("fpr:")]
+        if not primaries or primaries[0].upper() != self.fpr:
+            raise MirrorError(f"signing key fingerprint mismatch: got {primaries[:1]}, pinned {self.fpr}")
+        self._run(["--import", keyfile])
+
+    def _run(self, args, check=True):
+        p = subprocess.run(["gpg", "--homedir", self.home, "--batch", "--no-tty",
+                            "--trust-model", "always"] + args,
+                           capture_output=True, text=True)
+        if check and p.returncode != 0:
+            raise MirrorError(f"gpg failed: {p.stderr.strip()[:500]}")
+        return p
+
+    def _validsig(self, status):
+        for line in status.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "VALIDSIG":
+                if parts[-1].upper() == self.fpr:
+                    return True
+        return False
+
+    def clearsigned(self, data: bytes) -> bytes:
+        """Verify a clearsigned document; return ONLY the signed content."""
+        d = tempfile.mkdtemp(prefix="mirror-cs-", dir=self.home)
+        src, out, st = (os.path.join(d, x) for x in ("in", "out", "status"))
+        with open(src, "wb") as f:
+            f.write(data)
+        p = self._run(["--status-file", st, "--output", out, "--decrypt", src], check=False)
+        status = open(st).read() if os.path.exists(st) else ""
+        if p.returncode != 0 or not self._validsig(status):
+            raise MirrorError("clearsigned document failed GPG verification")
+        return open(out, "rb").read()
+
+    def detached(self, sig_path, file_path):
+        st = os.path.join(self.home, "status-det")
+        p = self._run(["--status-file", st, "--verify", sig_path, file_path], check=False)
+        status = open(st).read() if os.path.exists(st) else ""
+        return p.returncode == 0 and self._validsig(status)
+
+    def close(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+# Debian version comparison (for picking the newest package in Packages)
+# --------------------------------------------------------------------------
+
+def _deb_order(c):
+    if c == "~":
+        return -1
+    if c.isdigit():
+        return 0
+    if c.isalpha():
+        return ord(c)
+    return ord(c) + 256
+
+
+def _deb_cmp_part(a, b):
+    while a or b:
+        na = re.match(r"^[^0-9]*", a).group(0)
+        nb = re.match(r"^[^0-9]*", b).group(0)
+        for i in range(max(len(na), len(nb))):
+            ca = _deb_order(na[i]) if i < len(na) else 0
+            cb = _deb_order(nb[i]) if i < len(nb) else 0
+            if ca != cb:
+                return -1 if ca < cb else 1
+        a, b = a[len(na):], b[len(nb):]
+        da = re.match(r"^[0-9]*", a).group(0)
+        db = re.match(r"^[0-9]*", b).group(0)
+        ia, ib = int(da or 0), int(db or 0)
+        if ia != ib:
+            return -1 if ia < ib else 1
+        a, b = a[len(da):], b[len(db):]
+    return 0
+
+
+def deb_version_cmp(a, b):
+    def split(v):
+        ep, _, rest = v.partition(":") if ":" in v else ("0", "", v)
+        up, _, rev = rest.rpartition("-") if "-" in rest else (rest, "", "0")
+        return int(ep), up, rev
+    ea, ua, ra = split(a)
+    eb, ub, rb = split(b)
+    if ea != eb:
+        return -1 if ea < eb else 1
+    return _deb_cmp_part(ua, ub) or _deb_cmp_part(ra, rb)
+
+
+def parse_deb822(text):
+    stanzas, cur, last = [], {}, None
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                stanzas.append(cur)
+            cur, last = {}, None
+            continue
+        if line[0] in " \t" and last:
+            cur[last] += "\n" + line.strip()
+            continue
+        k, _, v = line.partition(":")
+        last = k.strip()
+        cur[last] = v.strip()
+    if cur:
+        stanzas.append(cur)
+    return stanzas
+
+
+# --------------------------------------------------------------------------
+# Resolvers: each returns {"version": str, "assets": [asset, ...]}
+# asset = {key, name, url, platform, arch, kind, version, upstream_filename,
+#          latest_url (bool), fingerprint {...}, expect {...}, optional}
+# --------------------------------------------------------------------------
+
+def asset(key, name, url, platform, arch, kind, version=None, latest=False, expect=None, **extra):
+    check_url(url)
+    a = {
+        "key": key,
+        "name": safe_name(name),
+        "url": url,
+        "upstream_filename": urllib.parse.unquote(url.rsplit("/", 1)[-1]),
+        "platform": platform,
+        "arch": arch,
+        "kind": kind,
+        "version": version,
+        "latest_url": latest,
+        "expect": expect or {},
+    }
+    a.update(extra)
+    if latest:
+        a["fingerprint"] = head(url)
+        fp = a["fingerprint"]
+        a["fingerprint_key"] = {k: fp.get(k) for k in ("etag", "last_modified", "content_length")}
+        if fp.get("content_md5"):
+            a["expect"]["md5_b64"] = fp["content_md5"]
+    else:
+        a["fingerprint_key"] = {"url": url}
+    return a
+
+
+def resolve_claude(p):
+    assets = []
+    versions = set()
+    prefix = p["download_path_prefix"]
+    for t in p["targets"]:
+        api = f"{p['api_base']}/{t['platform']}/{t['arch']}/{t['format']}/latest"
+        j = get_json(api)
+        url, ver = j.get("url"), str(j.get("version", ""))
+        if not url or not re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,63}", ver):
+            raise MirrorError(f"unexpected update API answer from {api}")
+        check_url(url)
+        if not urllib.parse.urlsplit(url).path.startswith(prefix):
+            raise MirrorError(f"download URL outside {prefix}: {url}")
+        ext = os.path.splitext(urllib.parse.urlsplit(url).path)[1]
+        base = "ClaudeSetup" if t["format"] == "setup" else "Claude"
+        name = f"{base}-{ver}-{t['platform']}-{t['arch']}{ext}"
+        versions.add(ver)
+        assets.append(asset(f"{t['platform']}-{t['arch']}-{t['format']}", name, url,
+                            t["platform"], t["arch"], t["format"], ver,
+                            api_endpoint=api))
+    apt = p.get("apt")
+    if apt:
+        assets += resolve_apt(apt)
+        versions |= {a["version"] for a in assets if a["kind"] == "deb"}
+    return {"version": ", ".join(sorted(versions)), "assets": assets}
+
+
+def resolve_apt(apt):
+    key = get_bytes(apt["key_url"], 1024 * 1024)
+    gpg = GPG(key, apt["key_fingerprint"])
+    try:
+        base = apt["base_url"].rstrip("/")
+        signed = gpg.clearsigned(get_bytes(f"{base}/dists/{apt['suite']}/InRelease"))
+        rel = parse_deb822(signed.decode("utf-8"))[0]
+        sums = {}
+        for line in rel.get("SHA256", "").splitlines():
+            parts = line.split()
+            if len(parts) == 3:
+                sums[parts[2]] = (parts[0].lower(), int(parts[1]))
+        out = []
+        for arch in apt["archs"]:
+            rel_path = f"{apt['component']}/binary-{arch}/Packages"
+            if rel_path not in sums:
+                raise MirrorError(f"InRelease has no SHA256 entry for {rel_path}")
+            raw = get_bytes(f"{base}/dists/{apt['suite']}/{rel_path}")
+            if hashlib.sha256(raw).hexdigest() != sums[rel_path][0] or len(raw) != sums[rel_path][1]:
+                raise MirrorError(f"{rel_path} does not match signed InRelease")
+            best = None
+            for s in parse_deb822(raw.decode("utf-8")):
+                if s.get("Package") != apt["package"] or s.get("Architecture") not in (arch, "all"):
+                    continue
+                if best is None or deb_version_cmp(s["Version"], best["Version"]) > 0:
+                    best = s
+            if not best:
+                raise MirrorError(f"no {apt['package']} package for {arch}")
+            fn = best["Filename"]
+            if ".." in fn or fn.startswith("/") or not re.fullmatch(r"[A-Za-z0-9._+~/-]+", fn):
+                raise MirrorError(f"suspicious Filename in Packages: {fn}")
+            url = f"{base}/{fn}"
+            out.append(asset(f"linux-{arch}-deb", fn.rsplit("/", 1)[-1], url, "linux", arch, "deb",
+                             best["Version"],
+                             expect={"sha256": best["SHA256"].lower(), "size": int(best["Size"]),
+                                     "source": "apt Packages (signed InRelease)"},
+                             gpg_key_fingerprint=apt["key_fingerprint"]))
+        return out
+    finally:
+        gpg.close()
+
+
+class _Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            for k, v in attrs:
+                if k == "href" and v:
+                    self.links.append(v)
+
+
+def _parse_yml_files(text):
+    """Minimal parser for electron-updater channel files (files: url/sha512/size)."""
+    files, cur, version = [], None, None
+    for line in text.splitlines():
+        m = re.match(r"^version:\s*['\"]?([^'\"\s]+)", line)
+        if m:
+            version = m.group(1)
+        m = re.match(r"^\s*-\s*url:\s*['\"]?([^'\"]+?)['\"]?\s*$", line)
+        if m:
+            cur = {"url": m.group(1)}
+            files.append(cur)
+            continue
+        m = re.match(r"^\s+(sha512|size):\s*['\"]?([^'\"\s]+)", line)
+        if m and cur is not None:
+            cur[m.group(1)] = m.group(2)
+    return version, files
+
+
+def resolve_hermes(p):
+    base = p["base_url"].rstrip("/")
+    ch = p["channel"]
+    index_url = f"{base}/{ch}/index.html"
+    parser = _Links()
+    parser.feed(get_text(index_url))
+    exts = tuple(p["asset_extensions"])
+    found = {}
+    tags = set()
+    for href in parser.links:
+        url = urllib.parse.urljoin(index_url, href)
+        sp = urllib.parse.urlsplit(url)
+        if sp.scheme != "https" or (sp.hostname or "") not in CONFIG["allowed_hosts"]:
+            continue
+        m = re.fullmatch(r"/releases/tag/([A-Za-z0-9._-]+)/([^/]+)", sp.path)
+        if not m or not m.group(2).endswith(exts):
+            continue
+        url = urllib.parse.urlunsplit(("https", sp.hostname, sp.path, "", ""))
+        tags.add(m.group(1))
+        found[url] = m.group(2)
+    if not found:
+        raise MirrorError(f"no downloadable assets found on {index_url}")
+    if len(tags) != 1:
+        raise MirrorError(f"expected one upstream tag on {index_url}, found {sorted(tags)}")
+    upstream_tag = tags.pop()
+    # Optional electron-updater feeds add hashes and files the index does not link.
+    sha512 = {}
+    for tmpl in p.get("optional_feeds", []):
+        furl = tmpl.format(base=base, channel=ch)
+        try:
+            _, files = _parse_yml_files(get_text(furl))
+        except (urllib.error.HTTPError, MirrorError) as e:
+            log(f"optional feed unavailable: {furl} ({e})")
+            continue
+        for f in files:
+            u = urllib.parse.urljoin(furl, f["url"])
+            try:
+                check_url(u)
+            except MirrorError:
+                continue
+            fname = urllib.parse.unquote(u.rsplit("/", 1)[-1])
+            sha512[fname] = {"sha512_b64": f.get("sha512"), "size": f.get("size"), "feed": furl}
+            if u.endswith(exts) and f"/releases/tag/{upstream_tag}/" in u and u not in found:
+                found[u] = fname
+    assets, versions = [], set()
+    for url, fname in sorted(found.items()):
+        m = re.match(r"^[A-Za-z]+-(\d+\.\d+\.\d+[0-9A-Za-z.+-]*?)-(mac|win|linux)-([A-Za-z0-9_]+)\.", fname)
+        ver = m.group(1) if m else upstream_tag
+        plat = {"mac": "darwin", "win": "win32", "linux": "linux"}.get(m.group(2) if m else "", "unknown")
+        arch = m.group(3) if m else "unknown"
+        kind = fname.rsplit(".", 1)[-1].lower()
+        versions.add(ver)
+        exp = {}
+        if fname in sha512 and sha512[fname].get("sha512_b64"):
+            exp = {"sha512_b64": sha512[fname]["sha512_b64"], "source": sha512[fname]["feed"]}
+            if sha512[fname].get("size"):
+                exp["size"] = int(sha512[fname]["size"])
+        assets.append(asset(f"{plat}-{arch}-{kind}", fname, url, plat, arch, kind, ver,
+                            expect=exp, upstream_tag=upstream_tag))
+    # Record the Windows App Installer descriptor's version for the manifest.
+    try:
+        x = get_text(f"{base}/win32/{ch}/{ch}.appinstaller")
+        m = re.search(r'<AppInstaller[^>]*\bVersion="([0-9.]+)"', x)
+        if m:
+            for a in assets:
+                if a["platform"] == "win32":
+                    a["appinstaller_version"] = m.group(1)
+    except (urllib.error.HTTPError, MirrorError, UnicodeDecodeError) as e:
+        log(f"appinstaller descriptor unavailable: {e}")
+    return {"version": ", ".join(sorted(versions)), "upstream_tag": upstream_tag, "assets": assets}
+
+
+def resolve_codex(p):
+    root = ElementTree.fromstring(get_bytes(p["appcast_url"], 8 * 1024 * 1024))
+    best = None
+    for item in root.iter("item"):
+        bv = item.findtext(f"{{{SPARKLE_NS}}}version")
+        enc = item.find("enclosure")
+        if bv is None or enc is None or not bv.isdigit():
+            continue
+        if best is None or int(bv) > int(best[0]):
+            best = (bv, item, enc)
+    if not best:
+        raise MirrorError("appcast has no usable items")
+    bv, item, enc = best
+    short = item.findtext(f"{{{SPARKLE_NS}}}shortVersionString") or enc.get(f"{{{SPARKLE_NS}}}shortVersionString")
+    url = enc.get("url")
+    sig = enc.get(f"{{{SPARKLE_NS}}}edSignature")
+    length = enc.get("length")
+    hw = item.findtext(f"{{{SPARKLE_NS}}}hardwareRequirements") or "arm64"
+    if not (url and sig and length and short):
+        raise MirrorError("appcast item missing url, length, edSignature or version")
+    assets = [asset(f"darwin-{hw}-zip", f"ChatGPT-darwin-{hw}-{short}.zip", url, "darwin", hw, "zip",
+                    short, expect={"size": int(length), "sparkle_ed_signature": sig,
+                                   "source": p["appcast_url"]},
+                    sparkle_build=bv)]
+    for f in p["latest_files"]:
+        assets.append(asset(f["key"], f["name"], f["url"], f["platform"], f["arch"], f["kind"],
+                            None, latest=True))
+    ar = p.get("arch_repo")
+    if ar:
+        for arch in ar["archs"]:
+            pkg = f"chatgpt-bin-{short}-1-{arch}.pkg.tar.zst"
+            u = f"{ar['base_url']}/{short}/{arch}/{pkg}"
+            try:
+                a = asset(f"linux-{arch}-pkg", pkg, u, "linux", arch, "pkg.tar.zst", short,
+                          sig_url=u + ".sig",
+                          gpg_key_url=f"{ar['base_url']}/{short}/repository-signing-key.gpg",
+                          gpg_key_fingerprint=ar["key_fingerprint"])
+                head(u)  # existence check; Linux builds can lag the Mac feed
+                assets.append(a)
+            except urllib.error.HTTPError as e:
+                if not ar.get("optional"):
+                    raise
+                log(f"optional Arch package not available yet: {u} ({e.code})")
+    return {"version": short, "assets": assets}
+
+
+RESOLVERS = {"claude": resolve_claude, "hermes": resolve_hermes, "codex": resolve_codex}
+
+
+# --------------------------------------------------------------------------
+# GitHub (via the preinstalled gh CLI and GITHUB_TOKEN)
+# --------------------------------------------------------------------------
+
+def gh(args, check=True, capture=True):
+    p = subprocess.run(["gh"] + args, capture_output=capture, text=True)
+    if check and p.returncode != 0:
+        raise MirrorError(f"gh {' '.join(args[:3])} failed: {(p.stderr or '').strip()[:500]}")
+    return p
+
+
+def repo_is_private(repo):
+    return json.loads(gh(["api", f"repos/{repo}"]).stdout)["private"] is True
+
+
+def list_releases(repo):
+    out = []
+    page = 1
+    while True:
+        rs = json.loads(gh(["api", f"repos/{repo}/releases?per_page=100&page={page}"]).stdout)
+        out += rs
+        if len(rs) < 100:
+            return out
+        page += 1
+
+
+def tag_re(prefix):
+    return re.compile(rf"^{re.escape(prefix)}-\d{{6}}(-\d+)?$")
+
+
+def previous_manifest(repo, prefix, releases):
+    rx = tag_re(prefix)
+    mine = [r for r in releases if rx.match(r["tag_name"]) and not r["draft"]]
+    if not mine:
+        return None
+    mine.sort(key=lambda r: r["created_at"], reverse=True)
+    rel = mine[0]
+    d = tempfile.mkdtemp(prefix="mirror-prev-")
+    gh(["release", "download", rel["tag_name"], "-R", repo, "-p", "manifest.json", "-D", d])
+    with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+        m = json.load(f)
+    shutil.rmtree(d, ignore_errors=True)
+    return m
+
+
+def next_tag(prefix, releases, date):
+    existing = {r["tag_name"] for r in releases}
+    tag = f"{prefix}-{date}"
+    n = 2
+    while tag in existing:
+        tag = f"{prefix}-{date}-{n}"
+        n += 1
+    return tag
+
+
+# --------------------------------------------------------------------------
+# plan
+# --------------------------------------------------------------------------
+
+def cmd_plan(a):
+    load_config(a.config)
+    repo = a.repo
+    wanted = [x for x in (a.products or "").split(",") if x]
+    private = repo_is_private(repo)
+    releases = list_releases(repo)
+    date = datetime.now(timezone.utc).strftime("%y%m%d")
+    plan = {"repo": repo, "repo_private": private, "date": date, "created_at": now_iso(), "products": {}}
+    errors = []
+    for name, p in CONFIG["products"].items():
+        if wanted and name not in wanted:
+            continue
+        entry = {"display_name": p["display_name"], "tag_prefix": p["tag_prefix"]}
+        plan["products"][name] = entry
+        if not p.get("enabled", True):
+            entry["status"] = "disabled"
+            continue
+        if p.get("redistribution") == "proprietary" and not private and not p.get("allow_public_redistribution"):
+            entry["status"] = "blocked-public-repo"
+            log(f"{name}: proprietary and repo is public; not publishing (see README)")
+            continue
+        try:
+            res = RESOLVERS[p["resolver"]](p)
+            prev = previous_manifest(repo, p["tag_prefix"], releases)
+        except Exception as e:  # noqa: BLE001 - one product's failure must not stop the others
+            entry["status"] = "error"
+            entry["error"] = str(e)
+            errors.append(f"{name}: {e}")
+            log(f"{name}: resolve failed: {e}")
+            continue
+        names = [x["name"] for x in res["assets"]]
+        if len(names) != len(set(names)):
+            entry["status"] = "error"
+            entry["error"] = "duplicate asset names"
+            errors.append(f"{name}: duplicate asset names")
+            continue
+        prev_fp = {x["key"]: x.get("fingerprint_key") for x in (prev or {}).get("assets", [])}
+        changed = [x["key"] for x in res["assets"] if prev_fp.get(x["key"]) != x["fingerprint_key"]]
+        entry.update(res)
+        entry["previous_tag"] = (prev or {}).get("tag")
+        entry["previous_pins"] = (prev or {}).get("pins", {})
+        entry["changed_keys"] = changed
+        if changed or a.force:
+            entry["status"] = "publish"
+            entry["tag"] = next_tag(p["tag_prefix"], releases, date)
+            log(f"{name}: {len(changed)} changed asset(s) -> {entry['tag']}")
+        else:
+            entry["status"] = "unchanged"
+            log(f"{name}: unchanged since {entry['previous_tag']}")
+    to_publish = [k for k, v in plan["products"].items() if v.get("status") == "publish"]
+    plan["publish"] = to_publish
+    plan["errors"] = errors
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(plan, f, indent=2)
+    gho = os.environ.get("GITHUB_OUTPUT")
+    if gho:
+        with open(gho, "a", encoding="utf-8") as f:
+            delim = "PLAN_" + hashlib.sha256(os.urandom(16)).hexdigest()
+            f.write(f"plan<<{delim}\n{json.dumps(plan, separators=(',', ':'))}\n{delim}\n")
+            f.write(f"products={json.dumps(to_publish)}\n")
+            f.write(f"any={'true' if to_publish else 'false'}\n")
+            f.write(f"errors={'true' if errors else 'false'}\n")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("## Mirror plan\n\n| product | status | upstream version | tag |\n|---|---|---|---|\n")
+            for k, v in plan["products"].items():
+                f.write(f"| {k} | {v.get('status')} | {v.get('version', '')} | {v.get('tag', '')} |\n")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# verify-platform (macOS / Windows runners)
+# --------------------------------------------------------------------------
+
+def _run(cmd, timeout=1800, env=None, stdin_text=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
+                       input=stdin_text if stdin_text is not None else "")
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def _verify_mac_app(app):
+    import plistlib
+    r = {"app": os.path.basename(app)}
+    rc, out = _run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", app])
+    r["codesign_verify"] = "pass" if rc == 0 else "fail"
+    r["codesign_output"] = out.strip()[-800:]
+    rc, out = _run(["codesign", "--verify", "--check-notarization", "-R=notarized", app])
+    r["notarization"] = "pass" if rc == 0 else "fail"
+    r["notarization_output"] = out.strip()[-800:]
+    rc, out = _run(["codesign", "-dvv", app])
+    m = re.search(r"^TeamIdentifier=(\S+)", out, re.M)
+    r["team_id"] = m.group(1) if m else None
+    r["authority"] = re.findall(r"^Authority=(.+)$", out, re.M)
+    rc, out = _run(["spctl", "--assess", "--type", "execute", "-vv", app])
+    r["gatekeeper"] = ("not-evaluated" if "override=security disabled" in out
+                       else ("pass" if rc == 0 else "fail"))
+    r["gatekeeper_output"] = out.strip()[-400:]
+    try:
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        r["bundle_id"] = info.get("CFBundleIdentifier")
+        r["bundle_version"] = info.get("CFBundleShortVersionString")
+        r["bundle_build"] = info.get("CFBundleVersion")
+        if info.get("SUPublicEDKey"):
+            r["sparkle_public_key"] = info["SUPublicEDKey"]
+    except Exception as e:  # noqa: BLE001
+        r["info_plist_error"] = str(e)
+    r["ok"] = r["codesign_verify"] == "pass" and r["notarization"] == "pass" and bool(r["team_id"])
+    return r
+
+
+def _find_apps(root):
+    apps = []
+    for name in sorted(os.listdir(root)):
+        pth = os.path.join(root, name)
+        if name.endswith(".app") and os.path.isdir(pth) and not os.path.islink(pth):
+            apps.append(pth)
+    return apps
+
+
+def verify_macos_file(path, kind):
+    work = tempfile.mkdtemp(prefix="mirror-mac-")
+    res = {}
+    try:
+        if kind == "dmg":
+            rc, out = _run(["codesign", "--verify", "--verbose=2", path])
+            res["dmg_signature"] = "pass" if rc == 0 else "unsigned-or-fail"
+            mnt = os.path.join(work, "mnt")
+            os.mkdir(mnt)
+            rc, out = _run(["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
+                            "-mountpoint", mnt, path], timeout=900, stdin_text="Y\n")
+            if rc != 0:
+                raise MirrorError(f"hdiutil attach failed: {out[-300:]}")
+            try:
+                apps = _find_apps(mnt)
+                if len(apps) != 1:
+                    raise MirrorError(f"expected one .app in DMG, found {len(apps)}")
+                res.update(_verify_mac_app(apps[0]))
+            finally:
+                _run(["hdiutil", "detach", mnt, "-force"])
+        elif kind == "zip":
+            dest = os.path.join(work, "x")
+            rc, out = _run(["ditto", "-x", "-k", path, dest], timeout=1800)
+            if rc != 0:
+                raise MirrorError(f"ditto failed: {out[-300:]}")
+            apps = _find_apps(dest)
+            if len(apps) != 1:
+                raise MirrorError(f"expected one .app in zip, found {len(apps)}")
+            res.update(_verify_mac_app(apps[0]))
+        else:
+            raise MirrorError(f"no macOS check for kind {kind}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return res
+
+
+_PS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$s = Get-AuthenticodeSignature -LiteralPath $env:MIRROR_FILE
+[pscustomobject]@{
+  Status = [string]$s.Status
+  StatusMessage = [string]$s.StatusMessage
+  Subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null }
+  Issuer = if ($s.SignerCertificate) { $s.SignerCertificate.Issuer } else { $null }
+  Thumbprint = if ($s.SignerCertificate) { $s.SignerCertificate.Thumbprint } else { $null }
+  NotAfter = if ($s.SignerCertificate) { $s.SignerCertificate.NotAfter.ToString('o') } else { $null }
+  TimeStamper = if ($s.TimeStamperCertificate) { $s.TimeStamperCertificate.Subject } else { $null }
+} | ConvertTo-Json -Compress
+"""
+
+
+def _signtool():
+    import glob
+    c = sorted(glob.glob(r"C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe"))
+    return c[-1] if c else None
+
+
+def _msix_version(path):
+    with zipfile.ZipFile(path) as z:
+        for member in ("AppxManifest.xml", "AppxMetadata/AppxBundleManifest.xml"):
+            try:
+                data = z.read(member)[:1024 * 1024].decode("utf-8", "replace")
+            except KeyError:
+                continue
+            m = re.search(r"<Identity\b[^>]*?\bVersion=\"([0-9.]+)\"", data)
+            n = re.search(r"<Identity\b[^>]*?\bName=\"([^\"]+)\"", data)
+            p = re.search(r"<Identity\b[^>]*?\bPublisher=\"([^\"]+)\"", data)
+            return {"package_version": m.group(1) if m else None,
+                    "package_name": n.group(1) if n else None,
+                    "package_publisher": p.group(1) if p else None}
+    return {}
+
+
+def verify_windows_file(path, kind):
+    env = dict(os.environ, MIRROR_FILE=path)
+    rc, out = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS_SCRIPT], env=env)
+    res = {"method": "Get-AuthenticodeSignature"}
+    try:
+        j = json.loads(out.strip().splitlines()[-1])
+    except Exception:  # noqa: BLE001
+        j = {"Status": "Error", "StatusMessage": out[-400:]}
+    res.update({k.lower(): v for k, v in j.items()})
+    if res.get("status") != "Valid" and kind in ("msix", "msixbundle", "appx"):
+        st = _signtool()
+        if st:
+            rc, out = _run([st, "verify", "/pa", "/v", path])
+            res["signtool_rc"] = rc
+            res["signtool_output"] = out.strip()[-1200:]
+            m = re.findall(r"Issued to:\s*(.+)", out)
+            if rc == 0:
+                res["method"] = "signtool verify /pa"
+                res["status"] = "Valid"
+                res["subject"] = m[0].strip() if m else res.get("subject")
+    if kind in ("msix", "msixbundle", "appx"):
+        try:
+            res.update(_msix_version(path))
+        except zipfile.BadZipFile as e:
+            res["package_error"] = str(e)
+    res["ok"] = res.get("status") == "Valid" and bool(res.get("subject"))
+    return res
+
+
+def cmd_verify_platform(a):
+    load_config(a.config)
+    with open(a.plan, encoding="utf-8") as f:
+        plan = json.load(f)
+    plat = a.platform
+    results = {}
+    failed = False
+    os.makedirs(a.work, exist_ok=True)
+    for pname in plan.get("publish", []):
+        entry = plan["products"][pname]
+        results[pname] = {}
+        for x in entry["assets"]:
+            if x["platform"] != plat:
+                continue
+            dest = os.path.join(a.work, f"{pname}--{x['name']}")
+            try:
+                info = download(x["url"], dest, x["expect"].get("size"))
+                if plat == "darwin":
+                    r = verify_macos_file(dest, x["kind"])
+                    if x["expect"].get("sparkle_ed_signature") and r.get("sparkle_public_key"):
+                        r["sparkle_signature"] = "pass" if ed25519_verify.verify_file(
+                            base64.b64decode(r["sparkle_public_key"]),
+                            base64.b64decode(x["expect"]["sparkle_ed_signature"]), dest) else "fail"
+                        r["ok"] = r["ok"] and r["sparkle_signature"] == "pass"
+                else:
+                    r = verify_windows_file(dest, x["kind"])
+                r["sha256"] = info["sha256"]
+                r["size"] = info["size"]
+            except Exception as e:  # noqa: BLE001
+                r = {"ok": False, "error": str(e)[:800]}
+            finally:
+                if os.path.exists(dest):
+                    os.remove(dest)
+            if not r.get("ok"):
+                failed = True
+                log(f"{pname} {x['key']}: platform verification FAILED: {json.dumps(r)[:600]}")
+            else:
+                log(f"{pname} {x['key']}: verified ({r.get('team_id') or r.get('subject')})")
+            results[pname][x["key"]] = r
+    doc = {"platform": plat, "verified_at": now_iso(), "results": results}
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2)
+    gho = os.environ.get("GITHUB_OUTPUT")
+    if gho:
+        with open(gho, "a", encoding="utf-8") as f:
+            delim = "VERIFY_" + hashlib.sha256(os.urandom(16)).hexdigest()
+            f.write(f"result<<{delim}\n{json.dumps(doc, separators=(',', ':'))}\n{delim}\n")
+    # A failure here blocks only that product: publish refuses assets without ok=true.
+    if failed:
+        log("one or more files failed verification; affected products will not be published")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# publish
+# --------------------------------------------------------------------------
+
+def _signer_identity(x, rec):
+    if x["platform"] == "darwin":
+        return ("apple_team_id", rec.get("team_id"))
+    if x["platform"] == "win32":
+        return ("windows_signer_subject", rec.get("subject"))
+    return (None, None)
+
+
+def cmd_publish(a):
+    load_config(a.config)
+    with open(a.plan, encoding="utf-8") as f:
+        plan = json.load(f)
+    pname = a.product
+    entry = plan["products"][pname]
+    pconf = CONFIG["products"][pname]
+    if entry.get("status") != "publish":
+        log(f"{pname}: nothing to publish ({entry.get('status')})")
+        return 0
+    if pconf.get("redistribution") == "proprietary" and not pconf.get("allow_public_redistribution"):
+        if not repo_is_private(plan["repo"]):
+            raise MirrorError(f"{pname}: repo became public; refusing to publish proprietary builds")
+    platform_results = {}
+    for path in a.verified or []:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                v = json.load(f)
+            platform_results.update({(v["platform"], k): r
+                                     for k, r in v["results"].get(pname, {}).items()})
+    out_dir = os.path.join(a.work, entry["tag"])
+    os.makedirs(out_dir, exist_ok=True)
+    pins = dict(entry.get("previous_pins") or {})
+    explicit = {k: v for k, v in (pconf.get("pins") or {}).items() if v}
+    manifest_assets = []
+    problems = []
+    gpg_cache = {}
+    for x in entry["assets"]:
+        dest = os.path.join(out_dir, x["name"])
+        checks = []
+        log(f"downloading {x['url']}")
+        info = download(x["url"], dest, x["expect"].get("size"))
+        exp = x["expect"]
+        if exp.get("size") is not None:
+            checks.append({"method": "size-vs-vendor", "result": "pass", "source": exp.get("source")})
+        if exp.get("sha256"):
+            ok = info["sha256"] == exp["sha256"]
+            checks.append({"method": "sha256-vs-vendor", "result": "pass" if ok else "fail",
+                           "source": exp.get("source")})
+        if exp.get("sha512_b64"):
+            ok = info["sha512_b64"] == exp["sha512_b64"]
+            checks.append({"method": "sha512-vs-electron-updater-feed", "result": "pass" if ok else "fail",
+                           "source": exp.get("source")})
+        if exp.get("md5_b64"):
+            ok = info["md5_b64"] == exp["md5_b64"]
+            checks.append({"method": "md5-vs-cdn-content-md5", "result": "pass" if ok else "fail",
+                           "weak": True})
+        if x.get("sig_url"):
+            kfp = x["gpg_key_fingerprint"]
+            if x["gpg_key_url"] not in gpg_cache:
+                gpg_cache[x["gpg_key_url"]] = GPG(get_bytes(x["gpg_key_url"], 1024 * 1024), kfp)
+            sig = dest + ".sig"
+            download(x["sig_url"], sig)
+            ok = gpg_cache[x["gpg_key_url"]].detached(sig, dest)
+            checks.append({"method": "gpg-detached-signature", "result": "pass" if ok else "fail",
+                           "key_fingerprint": kfp})
+            os.replace(sig, os.path.join(out_dir, x["name"] + ".sig"))
+        if x["platform"] in ("darwin", "win32"):
+            rec = platform_results.get((x["platform"], x["key"]))
+            if not rec:
+                checks.append({"method": "platform-signature", "result": "missing"})
+            else:
+                same = rec.get("sha256") == info["sha256"]
+                checks.append({"method": "platform-verified-same-bytes",
+                               "result": "pass" if same else "fail"})
+                vrec = {k: v for k, v in rec.items() if not k.endswith("_output")}
+                checks.append({"method": "apple-codesign+notarization" if x["platform"] == "darwin"
+                               else "authenticode", "result": "pass" if rec.get("ok") else "fail",
+                               "details": vrec})
+                pk, pv = _signer_identity(x, rec)
+                if pk and pv:
+                    want = explicit.get(pk) or pins.get(pk)
+                    if want and want != pv and not a.accept_signer_change:
+                        checks.append({"method": "signer-pin", "result": "fail",
+                                       "expected": want, "got": pv})
+                    else:
+                        checks.append({"method": "signer-pin", "result": "pass" if want else "first-seen",
+                                       "value": pv})
+                        pins[pk] = pv
+                if x["version"] is None:
+                    x["version"] = rec.get("bundle_version") or rec.get("package_version")
+                if rec.get("sparkle_public_key") and exp.get("sparkle_ed_signature"):
+                    key = rec["sparkle_public_key"]
+                    want = explicit.get("sparkle_ed_public_key") or pins.get("sparkle_ed_public_key")
+                    if want and want != key and not a.accept_signer_change:
+                        checks.append({"method": "sparkle-key-pin", "result": "fail"})
+                    else:
+                        pins["sparkle_ed_public_key"] = key
+                    ok = ed25519_verify.verify_file(base64.b64decode(key),
+                                                    base64.b64decode(exp["sparkle_ed_signature"]), dest)
+                    checks.append({"method": "sparkle-eddsa-signature", "result": "pass" if ok else "fail"})
+        if x["platform"] == "linux" and x["kind"] == "deb" and x["version"] is None:
+            rc, out = _run(["dpkg-deb", "-f", dest, "Version"])
+            if rc == 0:
+                x["version"] = out.strip()
+        if x["platform"] == "linux" and x["kind"] == "rpm" and x["version"] is None:
+            rc, out = _run(["rpm", "-qp", "--nosignature", "--qf", "%{VERSION}", dest])
+            if rc == 0:
+                x["version"] = out.strip()
+        failed = [c for c in checks if c["result"] in ("fail", "missing")]
+        strong = [c for c in checks if c["result"] == "pass" and not c.get("weak")
+                  and c["method"] not in ("size-vs-vendor", "signer-pin", "platform-verified-same-bytes")]
+        if failed:
+            problems.append(f"{x['key']}: {[c['method'] for c in failed]}")
+        elif not strong:
+            if x["kind"] in pconf.get("allow_unverified_kinds", []):
+                checks.append({"method": "none-available", "result": "unverified",
+                               "note": "vendor publishes no checksum or signature for this file"})
+            else:
+                problems.append(f"{x['key']}: no vendor checksum or signature check passed")
+        manifest_assets.append({
+            "key": x["key"], "name": x["name"], "platform": x["platform"], "arch": x["arch"],
+            "kind": x["kind"], "version": x["version"], "upstream_url": x["url"],
+            "upstream_final_url": info["final_url"], "upstream_filename": x["upstream_filename"],
+            "size": info["size"], "sha256": info["sha256"], "sha512": info["sha512"],
+            "fetched_at": now_iso(), "fingerprint_key": x["fingerprint_key"],
+            "upstream_fingerprint": x.get("fingerprint"), "verification": checks,
+            **{k: x[k] for k in ("upstream_tag", "appinstaller_version", "sparkle_build",
+                                 "api_endpoint") if k in x},
+        })
+    for g in gpg_cache.values():
+        g.close()
+    if problems:
+        for pr in problems:
+            log(f"FAIL {pname}: {pr}")
+        raise MirrorError(f"{pname}: verification failed; nothing published")
+
+    run_url = None
+    if os.environ.get("GITHUB_RUN_ID"):
+        run_url = (f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+                   f"{os.environ.get('GITHUB_REPOSITORY')}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+    manifest = {
+        "schema": 1, "product": pname, "display_name": entry["display_name"],
+        "tag": entry["tag"], "upstream_version": entry["version"],
+        "upstream_tag": entry.get("upstream_tag"), "license": pconf.get("license"),
+        "created_at": now_iso(), "workflow_run": run_url, "previous_tag": entry.get("previous_tag"),
+        "changed_keys": entry.get("changed_keys"), "pins": pins, "assets": manifest_assets,
+    }
+    files = sorted(os.listdir(out_dir))
+    with open(os.path.join(out_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+        for fn in files:
+            h = hashlib.sha256()
+            with open(os.path.join(out_dir, fn), "rb") as g:
+                for b in iter(lambda: g.read(1 << 20), b""):
+                    h.update(b)
+            f.write(f"{h.hexdigest()}  {fn}\n")
+    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    notes = [f"Mirror of **{entry['display_name']}** {entry['version']}, fetched from the vendor's own "
+             f"download hosts on {manifest['created_at']}.", "",
+             f"License: {pconf.get('license')}", "",
+             "| file | platform | version | sha256 | checks |", "|---|---|---|---|---|"]
+    for m in manifest_assets:
+        ok = ", ".join(c["method"] for c in m["verification"] if c["result"] == "pass")
+        notes.append(f"| `{m['name']}` | {m['platform']}-{m['arch']} | {m['version'] or ''} | "
+                     f"`{m['sha256'][:16]}…` | {ok or 'none available'} |")
+    notes += ["", "Full hashes are in `SHA256SUMS`; sources, hashes and signature results in `manifest.json`."]
+    if run_url:
+        notes.append(f"Built by {run_url}")
+    notes_path = os.path.join(a.work, f"{entry['tag']}-notes.md")
+    with open(notes_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(notes) + "\n")
+    if a.dry_run:
+        log(f"dry run: would publish {entry['tag']} with {len(files) + 2} files from {out_dir}")
+        return 0
+    repo = plan["repo"]
+    tag = entry["tag"]
+    title = f"{entry['display_name']} {entry['version']} ({plan['date']})"
+    gh(["release", "create", tag, "-R", repo, "--draft", "--title", title, "--notes-file", notes_path,
+        "--target", os.environ.get("GITHUB_SHA", "main")])
+    try:
+        for fn in files + ["SHA256SUMS", "manifest.json"]:
+            gh(["release", "upload", tag, "-R", repo, os.path.join(out_dir, fn)])
+        gh(["release", "edit", tag, "-R", repo, "--draft=false", "--latest=false"])
+    except MirrorError:
+        gh(["release", "delete", tag, "-R", repo, "--yes", "--cleanup-tag"], check=False)
+        raise
+    log(f"published {tag}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("plan")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--products", default="")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("verify-platform")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--platform", required=True, choices=["darwin", "win32"])
+    p.add_argument("--work", required=True)
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("publish")
+    p.add_argument("--plan", required=True)
+    p.add_argument("--product", required=True)
+    p.add_argument("--verified", nargs="*")
+    p.add_argument("--work", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--accept-signer-change", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        return {"plan": cmd_plan, "verify-platform": cmd_verify_platform, "publish": cmd_publish}[a.cmd](a)
+    except (MirrorError, urllib.error.URLError, OSError, ValueError) as e:
+        log(f"ERROR: {type(e).__name__}: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
