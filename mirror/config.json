@@ -24,6 +24,7 @@
         "{base}/linux/{channel}/{channel}-linux.yml",
         "{base}/linux/{channel}/{channel}-linux-arm64.yml"
       ],
+      "allow_unverified_kinds": ["appimage"],
       "pins": {"apple_team_id": null, "windows_signer_subject": null}
     },
     "claude-desktop": {

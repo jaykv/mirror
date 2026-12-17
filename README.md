@@ -43,8 +43,10 @@ affecting the others, and the run goes red.
 
 Codex's direct `.deb` and `.rpm` downloads have no vendor checksum or detached
 signature, so they are published with `"result": "unverified"` in the manifest
-(allowed by `allow_unverified_kinds` in the config). Remove those entries from
-`latest_files` if you'd rather not carry them.
+(allowed by `allow_unverified_kinds` in the config). The same goes for Hermes'
+Linux AppImages: the stable channel publishes no updater feed or checksum for
+them. Remove `appimage` / the `latest_files` entries from the config if you'd
+rather not carry unverified files.
 
 If a vendor changes its signing identity on purpose, the run fails at the
 signer-pin check. After checking the change, re-run with
