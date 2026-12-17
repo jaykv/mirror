@@ -205,5 +205,25 @@ class TagNames(unittest.TestCase):
         self.assertFalse(mirror.tag_re("hermes").match("hermes-evil-261217"))
 
 
+class VersionGate(unittest.TestCase):
+    def test_captured_versions(self):
+        rels = [
+            {"tag_name": "hermes-261217", "draft": False, "body": "x\n<!-- mirror-upstream-version: 1.0.7 -->\n"},
+            {"tag_name": "hermes-261218", "draft": True, "body": "<!-- mirror-upstream-version: 9.9.9 -->"},
+            {"tag_name": "other-261217", "draft": False, "body": "<!-- mirror-upstream-version: 2.0.0 -->"},
+        ]
+        got = mirror.captured_versions("hermes", rels, {"upstream_version": "1.0.6"})
+        self.assertEqual(got, {"1.0.6", "1.0.7"})
+
+    def test_source_tag_mapping(self):
+        import json as _j
+        import re
+        cfg = _j.load(open(os.path.join(os.path.dirname(__file__), "..", "mirror", "config.json")))
+        pat = cfg["products"]["hermes"]["source"]["tag_pattern"]
+        self.assertEqual(re.fullmatch(pat, "rc.1-v1.0.6").group(1), "v1.0.6")
+        self.assertEqual(re.fullmatch(pat, "v2.3.4").group(1), "v2.3.4")
+        self.assertIsNone(re.fullmatch(pat, "v1.0.6;rm -rf"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

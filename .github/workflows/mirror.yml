@@ -1,9 +1,9 @@
 name: mirror
 
-# Daily: check each vendor's own feed, and when a new upstream build appears,
+# Daily: check each vendor's own feed, and when a new upstream VERSION appears,
 # download it, verify it, and publish it as a GitHub release tagged
-# <product>-YYMMDD (UTC). Unchanged products are skipped, so re-runs never
-# create duplicate releases.
+# <product>-YYMMDD (UTC). A version that is already mirrored is never released
+# again, so most days create nothing and re-runs never duplicate releases.
 #
 # Supply chain: this workflow uses no third-party actions at all (the repo is
 # fetched with plain git), so there is nothing to pin or to be swapped under us.

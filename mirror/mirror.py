@@ -615,6 +615,24 @@ def previous_manifest(repo, prefix, releases):
     return m
 
 
+VERSION_MARKER = "<!-- mirror-upstream-version: "
+
+
+def captured_versions(prefix, releases, prev_manifest_doc):
+    """Every upstream version already mirrored under this product's tags."""
+    rx = tag_re(prefix)
+    seen = set()
+    for r in releases:
+        if r.get("draft") or not rx.match(r["tag_name"]):
+            continue
+        for line in (r.get("body") or "").splitlines():
+            if line.startswith(VERSION_MARKER) and line.rstrip().endswith("-->"):
+                seen.add(line[len(VERSION_MARKER):].rstrip()[:-3].strip())
+    if prev_manifest_doc and prev_manifest_doc.get("upstream_version"):
+        seen.add(prev_manifest_doc["upstream_version"])
+    return seen
+
+
 def next_tag(prefix, releases, date):
     existing = {r["tag_name"] for r in releases}
     tag = f"{prefix}-{date}"
@@ -671,14 +689,23 @@ def cmd_plan(a):
         entry["previous_tag"] = (prev or {}).get("tag")
         entry["previous_pins"] = (prev or {}).get("pins", {})
         entry["changed_keys"] = changed
-        if changed or a.force:
+        # A release is cut only when the upstream VERSION is new. Files that change
+        # under an already-mirrored version (CDN re-uploads, ETag churn) are ignored.
+        captured = captured_versions(p["tag_prefix"], releases, prev)
+        if res["version"] not in captured or a.force:
             entry["status"] = "publish"
             entry["tag"] = next_tag(p["tag_prefix"], releases, date)
-            log(f"{name}: {len(changed)} changed asset(s) -> {entry['tag']}")
+            log(f"{name}: new upstream version {res['version']} -> {entry['tag']}")
+        elif p.get("source") and prev and prev.get("upstream_version") == res["version"] \
+                and not any(x.get("kind") == "source" for x in prev.get("assets", [])):
+            entry["status"] = "backfill-source"
+            entry["tag"] = prev["tag"]
+            log(f"{name}: {res['version']} already mirrored in {prev['tag']}; adding its source archive")
         else:
             entry["status"] = "unchanged"
-            log(f"{name}: unchanged since {entry['previous_tag']}")
-    to_publish = [k for k, v in plan["products"].items() if v.get("status") == "publish"]
+            log(f"{name}: version {res['version']} already mirrored ({entry['previous_tag']}); no release")
+    to_publish = [k for k, v in plan["products"].items()
+                  if v.get("status") in ("publish", "backfill-source")]
     plan["publish"] = to_publish
     plan["errors"] = errors
     with open(a.out, "w", encoding="utf-8") as f:
@@ -862,6 +889,8 @@ def cmd_verify_platform(a):
     os.makedirs(a.work, exist_ok=True)
     for pname in plan.get("publish", []):
         entry = plan["products"][pname]
+        if entry.get("status") != "publish":
+            continue
         results[pname] = {}
         for x in entry["assets"]:
             if x["platform"] != plat:
@@ -909,6 +938,92 @@ def cmd_verify_platform(a):
 # publish
 # --------------------------------------------------------------------------
 
+def _git(args, cwd=None):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    p = subprocess.run(["git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
+                        "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"] + args,
+                       cwd=cwd, capture_output=True, text=True, env=env, timeout=1800)
+    if p.returncode != 0:
+        raise MirrorError(f"git {args[0]} failed: {p.stderr.strip()[:400]}")
+    return p.stdout
+
+
+def build_source_archive(src, upstream_tag, version, out_dir):
+    """git archive of the upstream tag, checked against the remote's tag -> commit."""
+    url = src["git_url"]
+    sp = urllib.parse.urlsplit(url)
+    if sp.scheme != "https" or (sp.hostname or "") not in CONFIG.get("source_hosts", []):
+        raise MirrorError(f"source repo not allowed: {url}")
+    m = re.fullmatch(src["tag_pattern"], upstream_tag or "") or re.fullmatch(src["tag_pattern"], version or "")
+    if not m:
+        raise MirrorError(f"cannot map upstream tag {upstream_tag!r} to a git tag")
+    gtag = src.get("tag_template", "{0}").format(*m.groups())
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", gtag):
+        raise MirrorError(f"bad git tag {gtag!r}")
+    refs = {}
+    for line in _git(["ls-remote", "--tags", url, f"refs/tags/{gtag}", f"refs/tags/{gtag}^{{}}"]).splitlines():
+        sha, ref = line.split("\t", 1)
+        refs[ref] = sha
+    commit = refs.get(f"refs/tags/{gtag}^{{}}") or refs.get(f"refs/tags/{gtag}")
+    if not commit:
+        raise MirrorError(f"tag {gtag} not found in {url}")
+    work = tempfile.mkdtemp(prefix="mirror-src-")
+    try:
+        _git(["init", "-q", "--bare", work])
+        _git(["fetch", "-q", "--depth", "1", "--no-tags", url, f"+refs/tags/{gtag}:refs/tags/{gtag}"], cwd=work)
+        got = _git(["rev-parse", f"refs/tags/{gtag}^{{commit}}"], cwd=work).strip()
+        if got != commit:
+            raise MirrorError(f"fetched {gtag} is {got}, remote advertises {commit}")
+        annotated = _git(["cat-file", "-t", f"refs/tags/{gtag}"], cwd=work).strip() == "tag"
+        name = safe_name(f"{src['name']}-{gtag}-source.tar.gz")
+        dest = os.path.join(out_dir, name)
+        _git(["archive", "--format=tar.gz", f"--prefix={src['name']}-{gtag}/", "-o", dest, commit], cwd=work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    h256, h512 = hashlib.sha256(), hashlib.sha512()
+    with open(dest, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h256.update(b)
+            h512.update(b)
+    return {
+        "key": "source", "name": name, "platform": "any", "arch": "any", "kind": "source",
+        "version": gtag, "upstream_url": f"{url}/tree/{gtag}", "upstream_final_url": url,
+        "upstream_filename": None, "size": os.path.getsize(dest), "sha256": h256.hexdigest(),
+        "sha512": h512.hexdigest(), "fetched_at": now_iso(), "fingerprint_key": {"git_commit": commit},
+        "git_tag": gtag, "git_commit": commit, "annotated_tag": annotated,
+        "verification": [{"method": "git-tag-matches-remote-commit", "result": "pass",
+                          "commit": commit, "note": "built with git archive from the upstream tag"}],
+    }
+
+
+def _backfill_source(a, plan, entry, pconf):
+    repo, tag = plan["repo"], entry["tag"]
+    d = os.path.join(a.work, tag + "-backfill")
+    os.makedirs(d, exist_ok=True)
+    gh(["release", "download", tag, "-R", repo, "-p", "manifest.json", "-p", "SHA256SUMS", "-D", d, "--clobber"])
+    with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    if any(x.get("kind") == "source" for x in manifest["assets"]):
+        log(f"{tag} already has a source archive")
+        return 0
+    src = build_source_archive(pconf["source"], manifest.get("upstream_tag") or entry.get("upstream_tag"),
+                               manifest.get("upstream_version"), d)
+    manifest["assets"].append(src)
+    manifest["source_added_at"] = now_iso()
+    with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    with open(os.path.join(d, "SHA256SUMS"), "a", encoding="utf-8") as f:
+        f.write(f"{src['sha256']}  {src['name']}\n")
+    if a.dry_run:
+        log(f"dry run: would add {src['name']} to {tag}")
+        return 0
+    gh(["release", "upload", tag, "-R", repo, os.path.join(d, src["name"])])
+    gh(["release", "upload", tag, "-R", repo, "--clobber",
+        os.path.join(d, "SHA256SUMS"), os.path.join(d, "manifest.json")])
+    log(f"added {src['name']} to {tag}")
+    return 0
+
+
 def _signer_identity(x, rec):
     if x["platform"] == "darwin":
         return ("apple_team_id", rec.get("team_id"))
@@ -924,6 +1039,8 @@ def cmd_publish(a):
     pname = a.product
     entry = plan["products"][pname]
     pconf = CONFIG["products"][pname]
+    if entry.get("status") == "backfill-source":
+        return _backfill_source(a, plan, entry, pconf)
     if entry.get("status") != "publish":
         log(f"{pname}: nothing to publish ({entry.get('status')})")
         return 0
@@ -1044,6 +1161,10 @@ def cmd_publish(a):
             log(f"FAIL {pname}: {pr}")
         raise MirrorError(f"{pname}: verification failed; nothing published")
 
+    if pconf.get("source"):
+        src = build_source_archive(pconf["source"], entry.get("upstream_tag"), entry.get("version"), out_dir)
+        manifest_assets.append(src)
+
     run_url = None
     if os.environ.get("GITHUB_RUN_ID"):
         run_url = (f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
@@ -1074,6 +1195,7 @@ def cmd_publish(a):
         notes.append(f"| `{m['name']}` | {m['platform']}-{m['arch']} | {m['version'] or ''} | "
                      f"`{m['sha256'][:16]}…` | {ok or 'none available'} |")
     notes += ["", "Full hashes are in `SHA256SUMS`; sources, hashes and signature results in `manifest.json`."]
+    notes.append(f"{VERSION_MARKER}{entry['version']} -->")
     if run_url:
         notes.append(f"Built by {run_url}")
     notes_path = os.path.join(a.work, f"{entry['tag']}-notes.md")

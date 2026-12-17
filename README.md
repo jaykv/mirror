@@ -14,13 +14,28 @@ every platform's file, verifies it, and publishes one release per product:
 | Codex / ChatGPT Desktop (OpenAI) | `codex-desktop-YYMMDD` | Sparkle appcast `persistent.oaistatic.com/codex-app-prod/appcast.xml`, the `latest` DMG/MSIX/deb/rpm links on the same host, and the signed Arch repo there |
 
 `YYMMDD` is the UTC date of the run. A second new build on the same day gets
-`-2`, `-3`, … appended. If nothing changed upstream, no release is created, so
-re-running the workflow is always safe.
+`-2`, `-3`, … appended.
+
+A release is created only when the vendor publishes a **new version number**.
+Every release records its upstream version (in `manifest.json` and as a hidden
+`<!-- mirror-upstream-version: … -->` line in the notes); if today's version is
+already among them, nothing is released, even if the vendor re-uploaded files
+under the same version. Many days will produce no release at all, and
+re-running the workflow is always safe. `force` overrides this.
 
 Each release contains the vendor files (renamed to include version, platform
 and arch where the upstream name does not), any detached `.sig` files,
 `SHA256SUMS`, and `manifest.json` with the source URL, version, size, SHA-256,
 SHA-512, fetch time and every verification result per file.
+
+For open-source products (Hermes) the release also carries
+`<name>-<tag>-source.tar.gz`: a `git archive` of the matching upstream git tag
+(`rc.1-v1.0.6` → `v1.0.6`), fetched from github.com with hooks disabled and no
+checkout, and checked against the commit the remote advertises for that tag.
+The commit SHA is recorded in `manifest.json`. If a release for the current
+version exists without a source archive, the next run adds it to that release
+instead of cutting a new one. Claude Desktop and Codex Desktop are closed
+source, so they have no source archive.
 
 ## What gets verified
 
@@ -87,7 +102,7 @@ for that product if you've decided that's acceptable.
 
 - Scheduled daily at 06:17 UTC.
 - Manually: Actions → mirror → Run workflow. Options: `products`
-  (comma-separated), `force` (publish even if unchanged), `dry_run`
+  (comma-separated), `force` (publish even if the version is already mirrored), `dry_run`
   (download and verify, no release), `accept_signer_change`.
 - Offline tests: `python3 -I tests/test_mirror.py` (needs `gpg` and `openssl`).
 

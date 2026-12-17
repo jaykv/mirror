@@ -18,14 +18,33 @@
       "resolver": "hermes",
       "channel": "stable",
       "base_url": "https://hermes-assets.nousresearch.com/releases",
-      "asset_extensions": [".dmg", ".zip", ".msixbundle", ".msix", ".AppImage", ".deb", ".rpm"],
+      "asset_extensions": [
+        ".dmg",
+        ".zip",
+        ".msixbundle",
+        ".msix",
+        ".AppImage",
+        ".deb",
+        ".rpm"
+      ],
       "optional_feeds": [
         "{base}/darwin/{channel}/{channel}-mac.yml",
         "{base}/linux/{channel}/{channel}-linux.yml",
         "{base}/linux/{channel}/{channel}-linux-arm64.yml"
       ],
-      "allow_unverified_kinds": ["appimage"],
-      "pins": {"apple_team_id": null, "windows_signer_subject": null}
+      "allow_unverified_kinds": [
+        "appimage"
+      ],
+      "pins": {
+        "apple_team_id": null,
+        "windows_signer_subject": null
+      },
+      "source": {
+        "git_url": "https://github.com/NousResearch/hermes-agent",
+        "tag_pattern": "(?:rc\\.\\d+-)?(v\\d+\\.\\d+\\.\\d+[A-Za-z0-9.-]*)",
+        "tag_template": "{0}",
+        "name": "hermes-agent"
+      }
     },
     "claude-desktop": {
       "enabled": true,
@@ -38,23 +57,53 @@
       "api_base": "https://api.anthropic.com/api/desktop",
       "download_path_prefix": "/releases/",
       "targets": [
-        {"platform": "darwin", "arch": "universal", "format": "dmg"},
-        {"platform": "darwin", "arch": "universal", "format": "zip"},
-        {"platform": "win32", "arch": "x64", "format": "msix"},
-        {"platform": "win32", "arch": "arm64", "format": "msix"},
-        {"platform": "win32", "arch": "x64", "format": "setup"},
-        {"platform": "win32", "arch": "arm64", "format": "setup"}
+        {
+          "platform": "darwin",
+          "arch": "universal",
+          "format": "dmg"
+        },
+        {
+          "platform": "darwin",
+          "arch": "universal",
+          "format": "zip"
+        },
+        {
+          "platform": "win32",
+          "arch": "x64",
+          "format": "msix"
+        },
+        {
+          "platform": "win32",
+          "arch": "arm64",
+          "format": "msix"
+        },
+        {
+          "platform": "win32",
+          "arch": "x64",
+          "format": "setup"
+        },
+        {
+          "platform": "win32",
+          "arch": "arm64",
+          "format": "setup"
+        }
       ],
       "apt": {
         "base_url": "https://downloads.claude.ai/claude-desktop/apt/stable",
         "suite": "stable",
         "component": "main",
         "package": "claude-desktop",
-        "archs": ["amd64", "arm64"],
+        "archs": [
+          "amd64",
+          "arm64"
+        ],
         "key_url": "https://downloads.claude.ai/claude-desktop/key.asc",
         "key_fingerprint": "31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
       },
-      "pins": {"apple_team_id": null, "windows_signer_subject": null}
+      "pins": {
+        "apple_team_id": null,
+        "windows_signer_subject": null
+      }
     },
     "codex-desktop": {
       "enabled": true,
@@ -66,23 +115,92 @@
       "resolver": "codex",
       "appcast_url": "https://persistent.oaistatic.com/codex-app-prod/appcast.xml",
       "latest_files": [
-        {"key": "darwin-arm64-dmg", "url": "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg", "platform": "darwin", "arch": "arm64", "kind": "dmg", "name": "Codex-darwin-arm64.dmg"},
-        {"key": "darwin-x64-dmg", "url": "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg", "platform": "darwin", "arch": "x64", "kind": "dmg", "name": "Codex-darwin-x64.dmg"},
-        {"key": "win32-x64-msix", "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix", "platform": "win32", "arch": "x64", "kind": "msix", "name": "ChatGPT-win32-x64.msix"},
-        {"key": "win32-arm64-msix", "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix", "platform": "win32", "arch": "arm64", "kind": "msix", "name": "ChatGPT-win32-arm64.msix"},
-        {"key": "linux-amd64-deb", "url": "https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_amd64.deb", "platform": "linux", "arch": "amd64", "kind": "deb", "name": "chatgpt_linux_amd64.deb"},
-        {"key": "linux-arm64-deb", "url": "https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_arm64.deb", "platform": "linux", "arch": "arm64", "kind": "deb", "name": "chatgpt_linux_arm64.deb"},
-        {"key": "linux-x86_64-rpm", "url": "https://persistent.oaistatic.com/codex-app-prod/linux/rpm/latest/chatgpt.x86_64.rpm", "platform": "linux", "arch": "x86_64", "kind": "rpm", "name": "chatgpt.x86_64.rpm"},
-        {"key": "linux-aarch64-rpm", "url": "https://persistent.oaistatic.com/codex-app-prod/linux/rpm/latest/chatgpt.aarch64.rpm", "platform": "linux", "arch": "aarch64", "kind": "rpm", "name": "chatgpt.aarch64.rpm"}
+        {
+          "key": "darwin-arm64-dmg",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg",
+          "platform": "darwin",
+          "arch": "arm64",
+          "kind": "dmg",
+          "name": "Codex-darwin-arm64.dmg"
+        },
+        {
+          "key": "darwin-x64-dmg",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/Codex-latest-x64.dmg",
+          "platform": "darwin",
+          "arch": "x64",
+          "kind": "dmg",
+          "name": "Codex-darwin-x64.dmg"
+        },
+        {
+          "key": "win32-x64-msix",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+          "platform": "win32",
+          "arch": "x64",
+          "kind": "msix",
+          "name": "ChatGPT-win32-x64.msix"
+        },
+        {
+          "key": "win32-arm64-msix",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix",
+          "platform": "win32",
+          "arch": "arm64",
+          "kind": "msix",
+          "name": "ChatGPT-win32-arm64.msix"
+        },
+        {
+          "key": "linux-amd64-deb",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_amd64.deb",
+          "platform": "linux",
+          "arch": "amd64",
+          "kind": "deb",
+          "name": "chatgpt_linux_amd64.deb"
+        },
+        {
+          "key": "linux-arm64-deb",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_arm64.deb",
+          "platform": "linux",
+          "arch": "arm64",
+          "kind": "deb",
+          "name": "chatgpt_linux_arm64.deb"
+        },
+        {
+          "key": "linux-x86_64-rpm",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/linux/rpm/latest/chatgpt.x86_64.rpm",
+          "platform": "linux",
+          "arch": "x86_64",
+          "kind": "rpm",
+          "name": "chatgpt.x86_64.rpm"
+        },
+        {
+          "key": "linux-aarch64-rpm",
+          "url": "https://persistent.oaistatic.com/codex-app-prod/linux/rpm/latest/chatgpt.aarch64.rpm",
+          "platform": "linux",
+          "arch": "aarch64",
+          "kind": "rpm",
+          "name": "chatgpt.aarch64.rpm"
+        }
       ],
       "arch_repo": {
         "base_url": "https://persistent.oaistatic.com/codex-app-prod/linux/arch",
-        "archs": ["x86_64", "aarch64"],
+        "archs": [
+          "x86_64",
+          "aarch64"
+        ],
         "key_fingerprint": "3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4",
         "optional": true
       },
-      "allow_unverified_kinds": ["deb", "rpm"],
-      "pins": {"apple_team_id": null, "windows_signer_subject": null, "sparkle_ed_public_key": null}
+      "allow_unverified_kinds": [
+        "deb",
+        "rpm"
+      ],
+      "pins": {
+        "apple_team_id": null,
+        "windows_signer_subject": null,
+        "sparkle_ed_public_key": null
+      }
     }
-  }
+  },
+  "source_hosts": [
+    "github.com"
+  ]
 }
