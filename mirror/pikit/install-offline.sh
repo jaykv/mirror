@@ -26,6 +26,7 @@ done
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd "$PROJECT" && pwd)"
 [ -f "$PROJECT/pnpm-lock.yaml" ] || { echo "no pnpm-lock.yaml in $PROJECT" >&2; exit 1; }
+cd "$PROJECT"  # node resolves from the working directory; keep it inside the project
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
