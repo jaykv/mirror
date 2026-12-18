@@ -1089,10 +1089,22 @@ def build_source_archive_commit(src, commit, label, out_dir):
         raise MirrorError("bad source github_repo/branch")
     # GitHub serves commits from a whole fork network by SHA, so prove the commit is
     # in the upstream branch's history (branch is identical to or ahead of it).
-    cmp = json.loads(gh(["api", f"repos/{gh_repo}/compare/{commit}...{branch}"]).stdout)
-    if cmp.get("status") not in ("identical", "ahead") or cmp.get("behind_by") != 0 \
-            or (cmp.get("base_commit") or {}).get("sha") != commit:
-        raise MirrorError(f"{commit} is not in {gh_repo}@{branch} history")
+    cmp_p = gh(["api", f"repos/{gh_repo}/compare/{commit}...{branch}"], check=False)
+    cmp = json.loads(cmp_p.stdout) if cmp_p.returncode == 0 else {}
+    on_branch = (cmp.get("status") in ("identical", "ahead") and cmp.get("behind_by") == 0
+                 and (cmp.get("base_commit") or {}).get("sha") == commit)
+    bundle_commit = commit
+    if not on_branch:
+        if not src.get("fallback_to_branch_head"):
+            raise MirrorError(f"{commit} is not in {gh_repo}@{branch} history")
+        # Some upstreams build from a private trunk and publish a rewritten public
+        # history, so the bundle's commit is not public. Archive the public branch
+        # head instead and say plainly that it is not proven to match the build.
+        commit = json.loads(gh(["api", f"repos/{gh_repo}/commits/{branch}"]).stdout)["sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise MirrorError(f"bad {gh_repo}@{branch} head {commit!r}")
+        label = f"{branch}-{commit[:12]}"
+        log(f"bundle commit {bundle_commit} is not public; archiving public {branch} head {commit}")
     work = tempfile.mkdtemp(prefix="mirror-src-")
     try:
         _git(["init", "-q", "--bare", work])
@@ -1115,9 +1127,14 @@ def build_source_archive_commit(src, commit, label, out_dir):
         "version": label, "upstream_url": f"{url}/tree/{commit}", "upstream_final_url": url,
         "upstream_filename": None, "size": os.path.getsize(dest), "sha256": h256.hexdigest(),
         "sha512": h512.hexdigest(), "fetched_at": now_iso(), "fingerprint_key": {"git_commit": commit},
-        "git_commit": commit, "git_branch": branch,
+        "git_commit": commit, "git_branch": branch, "bundle_commit": bundle_commit,
+        "matches_bundle": on_branch,
         "verification": [{"method": "commit-on-upstream-branch", "result": "pass", "commit": commit,
-                          "branch": branch, "note": "built with git archive from the commit in the bundle's build.json"}],
+                          "branch": branch, "note": "built with git archive from the commit in the bundle's build.json"}
+                         if on_branch else
+                         {"method": "public-branch-head", "result": "pass", "commit": commit, "branch": branch,
+                          "note": f"the bundle's commit {bundle_commit} is not in the public repo; this is the public "
+                                  f"{branch} head at mirror time and is not proven to match the build"}],
     }
 
 

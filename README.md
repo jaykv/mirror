@@ -45,6 +45,12 @@ workflow first checks with the GitHub API that this commit is in
 network by SHA, so a fetch alone would not prove that). The `berry-ui`
 submodule is not included.
 
+Berry builds from a private trunk and publishes a rewritten public history, so
+the commit in `build.json` is usually not on GitHub. Then the archive is
+`berry-main-<commit>-source.tar.gz`, the public `main` head at mirror time, and
+`manifest.json` marks it `"matches_bundle": false` with the bundle's own commit
+beside it. It is a source snapshot, not proof of what the build was made from.
+
 ## What gets verified
 
 Nothing downloaded is ever executed. A product's release is only created when

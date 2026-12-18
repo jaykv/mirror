@@ -222,7 +222,8 @@
         "git_url": "https://github.com/turing-machines/berry",
         "github_repo": "turing-machines/berry",
         "branch": "main",
-        "name": "berry"
+        "name": "berry",
+        "fallback_to_branch_head": true
       }
     }
   },
