@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -121,6 +122,16 @@ def get_bytes(url, limit=MAX_TEXT_BYTES):
         if len(data) > limit:
             raise MirrorError(f"response too large: {url}")
         return data
+
+
+def get_bytes_final(url, limit=MAX_TEXT_BYTES):
+    """Like get_bytes, but also return the URL after redirects (each hop allowlisted)."""
+    with _request(url) as r:
+        final = r.geturl()
+        data = r.read(limit + 1)
+    if len(data) > limit:
+        raise MirrorError(f"response too large: {url}")
+    return data, check_url(final)
 
 
 def get_text(url):
@@ -567,7 +578,74 @@ def resolve_codex(p):
     return {"version": short, "assets": assets}
 
 
-RESOLVERS = {"claude": resolve_claude, "hermes": resolve_hermes, "codex": resolve_codex}
+BERRY_TARGET_RE = re.compile(r"(linux|darwin|win32)-(x64|arm64)")
+
+
+def resolve_berry(p):
+    """Berry's own installer endpoint: /install?target=T redirects to the immutable
+    /v1/packages/<package>/<build>/<T>/files/berry.tar.gz.sha256 of the latest build."""
+    origin = p["origin"].rstrip("/")
+    host = urllib.parse.urlsplit(origin).hostname
+    pkg = p["package"]
+    assets, builds = [], {}
+    for t in p["targets"]:
+        if not BERRY_TARGET_RE.fullmatch(t):
+            raise MirrorError(f"bad berry target {t!r}")
+        data, final = get_bytes_final(f"{origin}/install?target={t}", 4096)
+        sp = urllib.parse.urlsplit(final)
+        m = re.fullmatch(rf"/v1/packages/{re.escape(pkg)}/([1-9][0-9]{{0,11}})/{re.escape(t)}/files/berry\.tar\.gz\.sha256",
+                         sp.path)
+        if sp.hostname != host or sp.query or sp.fragment or not m:
+            raise MirrorError(f"{t}: unexpected install redirect {final}")
+        digest = data.decode("ascii", errors="strict").strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise MirrorError(f"{t}: install checksum is not a SHA-256 hex digest")
+        build = m.group(1)
+        url = urllib.parse.urlunsplit(("https", host, sp.path[:-len(".sha256")], "", ""))
+        plat, arch = t.split("-")
+        assets.append(asset(f"{t}-tar.gz", f"berry-{build}-{t}.tar.gz", url, plat, arch, "tar.gz", build,
+                            expect={"sha256": digest, "source": final}, berry_build=int(build),
+                            platform_verify=False))
+        builds[t] = build
+    if not assets:
+        raise MirrorError("no berry targets configured")
+    uniq = sorted(set(builds.values()), key=int)
+    version = uniq[0] if len(uniq) == 1 else ", ".join(f"{t} {b}" for t, b in sorted(builds.items()))
+    return {"version": version, "upstream_tag": None, "assets": assets}
+
+
+def inspect_berry_bundle(path, limit=1024 * 1024):
+    """Read build.json and repository.json from a Berry bundle without extracting
+    anything to disk. Only regular files under the size limit are read."""
+    want = {"build.json", "repository.json"}
+    found = {}
+    with tarfile.open(path, "r:gz") as tf:
+        for m in tf:
+            n = m.name[2:] if m.name.startswith("./") else m.name
+            if n not in want:
+                continue
+            if n in found or not m.isreg() or m.size > limit:
+                raise MirrorError(f"{os.path.basename(path)}: unexpected {n} entry")
+            f = tf.extractfile(m)
+            found[n] = json.loads(f.read(limit + 1).decode("utf-8", errors="strict"))
+            if len(found) == len(want):
+                break
+    missing = want - set(found)
+    if missing:
+        raise MirrorError(f"{os.path.basename(path)}: bundle has no {sorted(missing)}")
+    b, r = found["build.json"], found["repository.json"]
+    if not isinstance(b, dict) or not re.fullmatch(r"[0-9a-f]{40}", str(b.get("revision", ""))) \
+            or not isinstance(b.get("build"), int) or isinstance(b.get("build"), bool):
+        raise MirrorError(f"{os.path.basename(path)}: build.json lacks revision/build")
+    if not isinstance(r, dict) or not isinstance(r.get("origin"), str) or not isinstance(r.get("root"), dict):
+        raise MirrorError(f"{os.path.basename(path)}: repository.json lacks origin/root")
+    root_sha = hashlib.sha256(json.dumps(r["root"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"revision": b["revision"], "build": b["build"], "repository_origin": r["origin"],
+            "tuf_root_sha256": root_sha}
+
+
+RESOLVERS = {"claude": resolve_claude, "hermes": resolve_hermes, "codex": resolve_codex,
+             "berry": resolve_berry}
 
 
 # --------------------------------------------------------------------------
@@ -893,7 +971,7 @@ def cmd_verify_platform(a):
             continue
         results[pname] = {}
         for x in entry["assets"]:
-            if x["platform"] != plat:
+            if x["platform"] != plat or not x.get("platform_verify", True):
                 continue
             dest = os.path.join(a.work, f"{pname}--{x['name']}")
             try:
@@ -996,6 +1074,53 @@ def build_source_archive(src, upstream_tag, version, out_dir):
     }
 
 
+def build_source_archive_commit(src, commit, label, out_dir):
+    """git archive of an upstream commit that must be on the upstream default branch."""
+    url = src["git_url"]
+    sp = urllib.parse.urlsplit(url)
+    if sp.scheme != "https" or (sp.hostname or "") not in CONFIG.get("source_hosts", []):
+        raise MirrorError(f"source repo not allowed: {url}")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        raise MirrorError(f"bad source commit {commit!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,60}", label or ""):
+        raise MirrorError(f"bad source label {label!r}")
+    gh_repo, branch = src["github_repo"], src.get("branch", "main")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", gh_repo) or not re.fullmatch(r"[A-Za-z0-9._/-]+", branch):
+        raise MirrorError("bad source github_repo/branch")
+    # GitHub serves commits from a whole fork network by SHA, so prove the commit is
+    # in the upstream branch's history (branch is identical to or ahead of it).
+    cmp = json.loads(gh(["api", f"repos/{gh_repo}/compare/{commit}...{branch}"]).stdout)
+    if cmp.get("status") not in ("identical", "ahead") or cmp.get("behind_by") != 0 \
+            or (cmp.get("base_commit") or {}).get("sha") != commit:
+        raise MirrorError(f"{commit} is not in {gh_repo}@{branch} history")
+    work = tempfile.mkdtemp(prefix="mirror-src-")
+    try:
+        _git(["init", "-q", "--bare", work])
+        _git(["fetch", "-q", "--depth", "1", "--no-tags", url, commit], cwd=work)
+        got = _git(["rev-parse", "FETCH_HEAD^{commit}"], cwd=work).strip()
+        if got != commit:
+            raise MirrorError(f"fetched {got}, expected {commit}")
+        name = safe_name(f"{src['name']}-{label}-source.tar.gz")
+        dest = os.path.abspath(os.path.join(out_dir, name))
+        _git(["archive", "--format=tar.gz", f"--prefix={src['name']}-{label}/", "-o", dest, commit], cwd=work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    h256, h512 = hashlib.sha256(), hashlib.sha512()
+    with open(dest, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h256.update(b)
+            h512.update(b)
+    return {
+        "key": "source", "name": name, "platform": "any", "arch": "any", "kind": "source",
+        "version": label, "upstream_url": f"{url}/tree/{commit}", "upstream_final_url": url,
+        "upstream_filename": None, "size": os.path.getsize(dest), "sha256": h256.hexdigest(),
+        "sha512": h512.hexdigest(), "fetched_at": now_iso(), "fingerprint_key": {"git_commit": commit},
+        "git_commit": commit, "git_branch": branch,
+        "verification": [{"method": "commit-on-upstream-branch", "result": "pass", "commit": commit,
+                          "branch": branch, "note": "built with git archive from the commit in the bundle's build.json"}],
+    }
+
+
 def _backfill_source(a, plan, entry, pconf):
     repo, tag = plan["repo"], entry["tag"]
     d = os.path.join(a.work, tag + "-backfill")
@@ -1006,8 +1131,14 @@ def _backfill_source(a, plan, entry, pconf):
     if any(x.get("kind") == "source" for x in manifest["assets"]):
         log(f"{tag} already has a source archive")
         return 0
-    src = build_source_archive(pconf["source"], manifest.get("upstream_tag") or entry.get("upstream_tag"),
-                               manifest.get("upstream_version"), d)
+    if pconf["source"].get("mode") == "commit":
+        if not manifest.get("upstream_revision"):
+            raise MirrorError(f"{tag}: manifest has no upstream_revision for the source archive")
+        src = build_source_archive_commit(pconf["source"], manifest["upstream_revision"],
+                                          manifest.get("upstream_build_label") or manifest["upstream_revision"][:12], d)
+    else:
+        src = build_source_archive(pconf["source"], manifest.get("upstream_tag") or entry.get("upstream_tag"),
+                                   manifest.get("upstream_version"), d)
     manifest["assets"].append(src)
     manifest["source_added_at"] = now_iso()
     with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
@@ -1091,7 +1222,23 @@ def cmd_publish(a):
             checks.append({"method": "gpg-detached-signature", "result": "pass" if ok else "fail",
                            "key_fingerprint": kfp})
             os.replace(sig, os.path.join(out_dir, x["name"] + ".sig"))
-        if x["platform"] in ("darwin", "win32"):
+        if x.get("berry_build") is not None:
+            bundle = inspect_berry_bundle(dest)
+            x["bundle"] = bundle
+            ok = bundle["build"] == x["berry_build"]
+            checks.append({"method": "bundle-build-matches-feed", "result": "pass" if ok else "fail",
+                           "build": bundle["build"], "revision": bundle["revision"]})
+            ok = bundle["repository_origin"].rstrip("/") == pconf["origin"].rstrip("/")
+            checks.append({"method": "bundle-repository-origin", "result": "pass" if ok else "fail",
+                           "origin": bundle["repository_origin"]})
+            want = explicit.get("berry_tuf_root_sha256") or pins.get("berry_tuf_root_sha256")
+            got = bundle["tuf_root_sha256"]
+            if want and want != got and not a.accept_signer_change:
+                checks.append({"method": "tuf-root-pin", "result": "fail", "expected": want, "got": got})
+            else:
+                checks.append({"method": "tuf-root-pin", "result": "pass" if want else "first-seen", "value": got})
+                pins["berry_tuf_root_sha256"] = got
+        if x["platform"] in ("darwin", "win32") and x.get("platform_verify", True):
             rec = platform_results.get((x["platform"], x["key"]))
             if not rec:
                 checks.append({"method": "platform-signature", "result": "missing"})
@@ -1135,7 +1282,8 @@ def cmd_publish(a):
                 x["version"] = out.strip()
         failed = [c for c in checks if c["result"] in ("fail", "missing")]
         strong = [c for c in checks if c["result"] == "pass" and not c.get("weak")
-                  and c["method"] not in ("size-vs-vendor", "signer-pin", "platform-verified-same-bytes")]
+                  and c["method"] not in ("size-vs-vendor", "signer-pin", "platform-verified-same-bytes",
+                                          "bundle-build-matches-feed", "bundle-repository-origin", "tuf-root-pin")]
         if failed:
             problems.append(f"{x['key']}: {[c['method'] for c in failed]}")
         elif not strong:
@@ -1152,7 +1300,7 @@ def cmd_publish(a):
             "fetched_at": now_iso(), "fingerprint_key": x["fingerprint_key"],
             "upstream_fingerprint": x.get("fingerprint"), "verification": checks,
             **{k: x[k] for k in ("upstream_tag", "appinstaller_version", "sparkle_build",
-                                 "api_endpoint") if k in x},
+                                 "api_endpoint", "berry_build", "bundle") if k in x},
         })
     for g in gpg_cache.values():
         g.close()
@@ -1161,8 +1309,24 @@ def cmd_publish(a):
             log(f"FAIL {pname}: {pr}")
         raise MirrorError(f"{pname}: verification failed; nothing published")
 
+    upstream_revision = None
+    build_label = None
+    revs = {}
+    for x in entry["assets"]:
+        if x.get("bundle"):
+            revs.setdefault(x["bundle"]["build"], set()).add(x["bundle"]["revision"])
+    if revs:
+        if any(len(v) != 1 for v in revs.values()):
+            raise MirrorError(f"{pname}: one build maps to several source revisions: {revs}")
+        newest = max(revs)
+        upstream_revision, build_label = next(iter(revs[newest])), str(newest)
     if pconf.get("source"):
-        src = build_source_archive(pconf["source"], entry.get("upstream_tag"), entry.get("version"), out_dir)
+        if pconf["source"].get("mode") == "commit":
+            if not upstream_revision:
+                raise MirrorError(f"{pname}: no source revision found in the bundles")
+            src = build_source_archive_commit(pconf["source"], upstream_revision, build_label, out_dir)
+        else:
+            src = build_source_archive(pconf["source"], entry.get("upstream_tag"), entry.get("version"), out_dir)
         manifest_assets.append(src)
 
     run_url = None
@@ -1173,6 +1337,7 @@ def cmd_publish(a):
         "schema": 1, "product": pname, "display_name": entry["display_name"],
         "tag": entry["tag"], "upstream_version": entry["version"],
         "upstream_tag": entry.get("upstream_tag"), "license": pconf.get("license"),
+        **({"upstream_revision": upstream_revision, "upstream_build_label": build_label} if upstream_revision else {}),
         "created_at": now_iso(), "workflow_run": run_url, "previous_tag": entry.get("previous_tag"),
         "changed_keys": entry.get("changed_keys"), "pins": pins, "assets": manifest_assets,
     }

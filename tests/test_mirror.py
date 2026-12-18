@@ -196,6 +196,84 @@ class Codex(unittest.TestCase):
         self.assertEqual(len({a["name"] for a in r["assets"]}), len(r["assets"]))
 
 
+class Berry(unittest.TestCase):
+    P = None
+
+    def setUp(self):
+        self.P = mirror.CONFIG["products"]["berry"]
+
+    def _net(self, builds, digest="ab" * 32, host="pkg.strawberry.ai"):
+        def gbf(url, limit=mirror.MAX_TEXT_BYTES):
+            mirror.check_url(url)
+            t = url.split("target=", 1)[1]
+            return (digest + "\n").encode(), mirror.check_url(
+                f"https://{host}/v1/packages/cli/{builds[t]}/{t}/files/berry.tar.gz.sha256")
+        return gbf
+
+    def test_resolve_same_build(self):
+        b = {t: "10642" for t in self.P["targets"]}
+        with mock.patch.object(mirror, "get_bytes_final", self._net(b)):
+            r = mirror.resolve_berry(self.P)
+        self.assertEqual(r["version"], "10642")
+        x = [a for a in r["assets"] if a["key"] == "linux-x64-tar.gz"][0]
+        self.assertEqual(x["url"], "https://pkg.strawberry.ai/v1/packages/cli/10642/linux-x64/files/berry.tar.gz")
+        self.assertEqual(x["name"], "berry-10642-linux-x64.tar.gz")
+        self.assertEqual(x["expect"]["sha256"], "ab" * 32)
+        self.assertFalse(x["platform_verify"])
+        self.assertEqual(x["fingerprint_key"], {"url": x["url"]})
+
+    def test_resolve_mixed_builds(self):
+        b = {"linux-x64": "11", "darwin-arm64": "9", "win32-x64": "11"}
+        with mock.patch.object(mirror, "get_bytes_final", self._net(b)):
+            r = mirror.resolve_berry(self.P)
+        self.assertEqual(r["version"], "darwin-arm64 9, linux-x64 11, win32-x64 11")
+
+    def test_resolve_rejects_bad_redirect_or_digest(self):
+        b = {t: "1" for t in self.P["targets"]}
+        with mock.patch.object(mirror, "get_bytes_final", self._net(b, digest="nothex")), \
+                self.assertRaises(mirror.MirrorError):
+            mirror.resolve_berry(self.P)
+
+        def other_path(url, limit=0):
+            return b"ab" * 32, "https://pkg.strawberry.ai/v1/packages/evil/1/linux-x64/files/berry.tar.gz.sha256"
+        with mock.patch.object(mirror, "get_bytes_final", other_path), self.assertRaises(mirror.MirrorError):
+            mirror.resolve_berry(self.P)
+
+    def _bundle(self, d, files):
+        import io
+        import json as _j
+        import tarfile
+        path = os.path.join(d, "b.tar.gz")
+        with tarfile.open(path, "w:gz") as tf:
+            for name, obj in files:
+                data = _j.dumps(obj).encode() if not isinstance(obj, bytes) else obj
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        return path
+
+    def test_inspect_bundle(self):
+        d = tempfile.mkdtemp()
+        try:
+            rev = "c" * 40
+            path = self._bundle(d, [("./node", b"x" * 10), ("./build.json", {"revision": rev, "build": 10642}),
+                                    ("./repository.json", {"origin": "https://pkg.strawberry.ai",
+                                                           "root": {"signed": {"version": 1}}})])
+            r = mirror.inspect_berry_bundle(path)
+            self.assertEqual((r["revision"], r["build"]), (rev, 10642))
+            self.assertEqual(r["repository_origin"], "https://pkg.strawberry.ai")
+            self.assertEqual(len(r["tuf_root_sha256"]), 64)
+            bad = self._bundle(d, [("./build.json", {"revision": "x", "build": 1}),
+                                   ("./repository.json", {"origin": "o", "root": {}})])
+            with self.assertRaises(mirror.MirrorError):
+                mirror.inspect_berry_bundle(bad)
+            missing = self._bundle(d, [("./build.json", {"revision": rev, "build": 1})])
+            with self.assertRaises(mirror.MirrorError):
+                mirror.inspect_berry_bundle(missing)
+        finally:
+            shutil.rmtree(d)
+
+
 class TagNames(unittest.TestCase):
     def test_next_tag(self):
         rels = [{"tag_name": "hermes-261217"}, {"tag_name": "hermes-261217-2"}]

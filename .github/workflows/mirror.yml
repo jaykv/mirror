@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       products:
-        description: "Comma-separated products to check (blank = all): hermes,claude-desktop,codex-desktop"
+        description: "Comma-separated products to check (blank = all): hermes,claude-desktop,codex-desktop,berry"
         required: false
         default: ""
       force:

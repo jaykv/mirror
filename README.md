@@ -1,6 +1,6 @@
 # mirror
 
-Mirrors desktop app builds that vendors host outside GitHub onto GitHub
+Mirrors app and runtime builds that vendors host outside GitHub onto GitHub
 releases, with SHA-256 sums, a manifest and signature checks for every file.
 
 A daily workflow ([`.github/workflows/mirror.yml`](.github/workflows/mirror.yml))
@@ -11,6 +11,7 @@ every platform's file, verifies it, and publishes one release per product:
 |---|---|---|
 | Hermes Agent Desktop (NousResearch) | `hermes-YYMMDD` | `hermes-assets.nousresearch.com/releases/stable/index.html` and the channel feeds beside it |
 | Claude Desktop (Anthropic) | `claude-desktop-YYMMDD` | `api.anthropic.com/api/desktop/<platform>/<arch>/<format>/latest` (macOS, Windows) and the signed apt repo `downloads.claude.ai/claude-desktop/apt/stable` (Linux) |
+| Berry Runtime (turing-machines/berry) | `berry-YYMMDD` | Berry's own installer endpoint `pkg.strawberry.ai/install?target=<target>` for `linux-x64`, `darwin-arm64` and `win32-x64`, which redirects to the immutable `/v1/packages/cli/<build>/<target>/files/berry.tar.gz.sha256` of the latest build |
 | Codex / ChatGPT Desktop (OpenAI) | `codex-desktop-YYMMDD` | Sparkle appcast `persistent.oaistatic.com/codex-app-prod/appcast.xml`, the `latest` DMG/MSIX/deb/rpm links on the same host, and the signed Arch repo there |
 
 `YYMMDD` is the UTC date of the run. A second new build on the same day gets
@@ -37,6 +38,13 @@ version exists without a source archive, the next run adds it to that release
 instead of cutting a new one. Claude Desktop and Codex Desktop are closed
 source, so they have no source archive.
 
+Berry has no git tags, so its source archive is `berry-<build>-source.tar.gz`:
+a `git archive` of the commit named in the bundle's own `build.json`. The
+workflow first checks with the GitHub API that this commit is in
+`turing-machines/berry@main` history (GitHub serves any commit of a fork
+network by SHA, so a fetch alone would not prove that). The `berry-ui`
+submodule is not included.
+
 ## What gets verified
 
 Nothing downloaded is ever executed. A product's release is only created when
@@ -51,6 +59,8 @@ affecting the others, and the run goes red.
 | GPG detached signature, key pinned by fingerprint `3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4` (from OpenAI's own `install-arch.sh`) | Codex Arch packages |
 | Sparkle EdDSA signature (`sparkle:edSignature`) against the app's `SUPublicEDKey` | Codex macOS update zip |
 | SHA-512 from the electron-updater channel feed, when the feed exists | Hermes |
+| SHA-256 from Berry's `berry.tar.gz.sha256` (the same check Berry's `install.sh` / `install.ps1` make), then the bundle's `build.json` build must equal the build in the feed URL and every target of one build must name the same source commit | Berry bundles |
+| the TUF trust root inside each Berry bundle (`repository.json`) is pinned by SHA-256 like a signer; a change fails the run until accepted | Berry bundles |
 | `codesign --verify --deep --strict`, notarization (`--check-notarization -R=notarized`), Team ID, on a macOS runner | every `.dmg` / `.zip` |
 | `Get-AuthenticodeSignature` (falls back to `signtool verify /pa` for MSIX), signer subject, on a Windows runner | every `.exe` / `.msix` / `.msixbundle` |
 | the bytes published are the same bytes the macOS/Windows runner verified (SHA-256 match) | darwin / win32 files |
