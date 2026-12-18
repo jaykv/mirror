@@ -1,0 +1,23 @@
+{
+ "_comment": "Settings for pikit_deps.py (the pi-kit offline dependency bundle).",
+ "upstream": "https://github.com/soverius-ai/pi-kit",
+ "track": {
+  "branch": "main",
+  "release_tag_pattern": "^v(\\d+)\\.(\\d+)\\.(\\d+)$"
+ },
+ "tag_prefix": "pi-kit",
+ "node_major": 24,
+ "supported_architectures": {
+  "os": ["linux", "darwin", "win32"],
+  "cpu": ["x64", "arm64"],
+  "libc": ["glibc", "musl"]
+ },
+ "electron_targets": ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"],
+ "allowed_hosts": [
+  "nodejs.org",
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com"
+ ],
+ "max_asset_bytes": 2147483000
+}
