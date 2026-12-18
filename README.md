@@ -116,3 +116,42 @@ Add an entry under `products` in `mirror/config.json`, add its download hosts
 to `allowed_hosts`, and, if its feed format is new, a resolver in
 `mirror/mirror.py` that returns the list of files with whatever
 vendor-declared sizes, hashes or signatures it can find.
+
+## pi-kit offline dependencies (`pi-kit-YYMMDD`)
+
+A second workflow, `.github/workflows/pi-kit-deps.yml` (daily at 06:47 UTC),
+bundles everything `pnpm install` needs for
+[soverius-ai/pi-kit](https://github.com/soverius-ai/pi-kit) so it can be
+built on an airgapped machine. It is a pnpm store, not `node_modules`.
+
+- **What it covers:** pi-kit's `main` and its newest `vX.Y.Z` tag. A release
+  is made only when one of their `pnpm-lock.yaml` files is not already covered
+  by an earlier `pi-kit-*` release.
+- **Release assets:** `pi-kit-deps-YYMMDD.tar.gz` (the pnpm store for every
+  lockfile package on Linux, macOS and Windows, x64 and arm64; the pnpm release
+  pi-kit pins; the Node headers node-pty compiles against; `install-offline.sh`),
+  Electron's runtime zips (only needed for `pnpm run dev`), `manifest.json`,
+  a CycloneDX SBOM (`sbom.cdx.json`) and `SHA256SUMS`.
+- **Checks:** every lockfile package's sha512 must match the npm registry's
+  and carry a valid registry signature by a key pinned in
+  `mirror/pikit/npm-registry-keys.json`. pnpm then fills the store from the
+  lockfile only, with install scripts off, and verifies each tarball against
+  the lockfile. Electron zips are checked against `checksums.json` inside the
+  verified `electron` package; Node headers against nodejs.org's SHASUMS256.
+  Finally the archive is installed and `pnpm build` is run as an unprivileged
+  user with networking cut, before anything is published.
+- **On the airgapped machine** (Node 24; on Linux also python3, make and g++):
+
+  ```sh
+  sha256sum -c SHA256SUMS --ignore-missing
+  tar -xzf pi-kit-deps-YYMMDD.tar.gz
+  ./pi-kit-deps/install-offline.sh /path/to/pi-kit
+  export PATH="$PWD/pi-kit-deps/bin:$PATH"
+  cd /path/to/pi-kit && pnpm build
+  ```
+
+  The script refuses a checkout whose `pnpm-lock.yaml` the bundle doesn't
+  cover (`manifest.json` lists the covered commits). For `pnpm run dev`, put
+  your platform's `electron-v*.zip` from the release into
+  `pi-kit-deps/electron/` before running it.
+- **Tests:** `python3 -I tests/test_pikit_deps.py` (offline; needs `node`).
