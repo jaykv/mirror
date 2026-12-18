@@ -566,7 +566,7 @@ def cmd_test(a):
         env["NX_DAEMON"] = "false"
         env["NX_NO_CLOUD"] = "true"
         log(f"offline install of {r['label']}")
-        p = subprocess.run(["bash", os.path.join(bundle, "install-offline.sh"), proj], env=env)
+        p = subprocess.run(["bash", os.path.join(bundle, "install-offline.sh"), proj], env=env, cwd=work)
         if p.returncode != 0:
             raise BundleError(f"{r['label']}: offline install failed")
         env["PATH"] = os.path.join(bundle, "bin") + os.pathsep + env["PATH"]

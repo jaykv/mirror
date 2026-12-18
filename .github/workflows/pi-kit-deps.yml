@@ -103,6 +103,7 @@ jobs:
           df -h / | tail -1
           sudo unshare --net -- bash -c '
             ip link set lo up
+            cd /home/pkoffline
             exec runuser -u pkoffline -- env -i HOME=/home/pkoffline PATH=/opt/node24/bin:/usr/bin:/bin \
               python3 -I '"$in"'/mirror/pikit_deps.py test --plan '"$in"'/plan.json --archive '"$archive"' \
                 --sources '"$in"'/src --electron-dir '"$in"'/out/electron --work /home/pkoffline/t'
