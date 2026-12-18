@@ -1,0 +1,124 @@
+name: openbot-deps
+
+# Daily: when CopilotKit/OpenBot's bun.lock (on main or the newest vX.Y.Z tag)
+# is one no earlier release covers, build a dependency bundle for personal
+# offline use and publish it as a release tagged openbot-YYMMDD (UTC).
+#
+# Supply chain: no third-party actions (plain git, curl and the runner's tools).
+# Every lockfile package, and the bun release itself, is checked against the npm
+# registry's pinned signing keys before anything is packed, bun fills its cache
+# with lifecycle scripts off, and the bundle is then installed and built as an
+# unprivileged user with networking off and no token, so package code never
+# runs where it could publish.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even if the lockfiles are already mirrored"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and test the bundle, but create no release"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: openbot-deps
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Install Node 24 from nodejs.org (checked against SHASUMS256)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          v=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -I -c 'import json,sys; print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith("v24.")))')
+          f="node-$v-linux-x64.tar.xz"
+          curl -fsSLO "https://nodejs.org/dist/$v/$f"
+          curl -fsSL "https://nodejs.org/dist/$v/SHASUMS256.txt" | grep " $f\$" | sha256sum -c -
+          sudo tar -xJf "$f" -C /opt
+          sudo ln -sfn "/opt/node-$v-linux-x64" /opt/node24
+          echo /opt/node24/bin >> "$GITHUB_PATH"
+          rm -f "$f"
+
+      - name: Offline self-tests
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -W ignore src/tests/test_openbot_deps.py
+
+      - name: Compare upstream lockfiles with mirrored releases
+        id: plan
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(plan --repo "$GITHUB_REPOSITORY" --out plan.json)
+          if [ "${IN_FORCE:-false}" = "true" ]; then args+=(--force); fi
+          python3 -I src/mirror/openbot_deps.py "${args[@]}"
+
+      - name: Verify packages and build the bundle
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        run: python3 -I src/mirror/openbot_deps.py build --plan plan.json --work work
+
+      - name: Offline install and build (unprivileged user, networking off)
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          sudo useradd --create-home --shell /bin/bash oboffline
+          in=/srv/openbot-test
+          sudo mkdir -p "$in"
+          sudo cp -r src/mirror plan.json work/src work/out "$in/"
+          sudo chmod -R a+rX "$in"
+          archive=$(ls "$in"/out/openbot-deps-*.tar.gz)
+          df -h / | tail -1
+          sudo unshare --net -- bash -c '
+            ip link set lo up
+            cd /home/oboffline
+            exec runuser -u oboffline -- env -i HOME=/home/oboffline PATH=/usr/bin:/bin \
+              python3 -I '"$in"'/mirror/openbot_deps.py test --plan '"$in"'/plan.json --archive '"$archive"' \
+                --sources '"$in"'/src --bun-dir '"$in"'/out --work /home/oboffline/t'
+          sudo pkill -KILL -u oboffline || true
+          sudo rm -rf "$in" /home/oboffline/t
+
+      - name: Publish the release
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(publish --plan plan.json --out-dir work/out)
+          if [ "${IN_DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          python3 -I src/mirror/openbot_deps.py "${args[@]}"

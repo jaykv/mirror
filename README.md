@@ -171,3 +171,46 @@ installed and built offline. It is a pnpm store, not `node_modules`.
   your platform's `electron-v*.zip` from the release into
   `pi-kit-deps/electron/` before running it.
 - **Tests:** `python3 -I tests/test_pikit_deps.py` (offline; needs `node`).
+
+## OpenBot offline dependencies (`openbot-YYMMDD`)
+
+`.github/workflows/openbot-deps.yml` (daily at 07:17 UTC) does the same for
+[CopilotKit/OpenBot](https://github.com/CopilotKit/OpenBot)'s root bun
+workspace (`app`, `shared`, `extension`, `management-agent`, `tokens`), so
+`bun install` and `bun run build` work offline. It is bun's package cache, not
+`node_modules`. OpenBot's desktop app, mobile app, Python agents and examples
+have their own lockfiles and are not covered.
+
+- **What it covers:** OpenBot's `main` and its newest `vX.Y.Z` tag. A release
+  is made only when one of their `bun.lock` files is not already covered by an
+  earlier `openbot-*` release.
+- **Release assets:** `openbot-deps-YYMMDD.tar.gz` (bun's cache for every
+  lockfile package on Linux glibc, macOS and Windows, x64 and arm64, plus
+  `install-offline.sh` and checksums of every cache file), the bun release
+  OpenBot pins as `bun-<version>-<target>.tgz` for six targets (take only
+  yours), `manifest.json`, a CycloneDX SBOM (`sbom.cdx.json`) and `SHA256SUMS`.
+  Linux musl, wasm and rare-CPU variants are left out (bun does not fetch them).
+- **Checks:** every lockfile package's sha512 must match the npm registry's
+  and carry a valid registry signature by a key pinned in
+  `mirror/pikit/npm-registry-keys.json`; the bun downloads are the
+  `@oven/bun-*` npm packages, checked the same way. bun then fills its cache
+  from the lockfile only, with lifecycle scripts off and the registry forced to
+  npmjs, and checks each tarball against the lockfile. Finally the archive is
+  installed and `bun run build` is run as an unprivileged user with networking
+  off, before anything is published.
+- **To use it offline** (Linux or macOS):
+
+  ```sh
+  sha256sum -c SHA256SUMS --ignore-missing
+  tar -xzf openbot-deps-YYMMDD.tar.gz
+  ./openbot-deps/install-offline.sh --bun . /path/to/OpenBot   # dir holding your bun-*.tgz
+  export PATH="$PWD/openbot-deps/bin:$PATH"
+  cd /path/to/OpenBot && cp -n .env.example .env && bun run build
+  ```
+
+  The script checks the bundle's files and the cache, refuses a checkout whose
+  `bun.lock` the bundle doesn't cover, and uses a bun of the pinned version
+  already on `PATH` if no bun tgz is given. On Windows, set
+  `BUN_INSTALL_CACHE_DIR` to `openbot-deps\cache` and run
+  `bun install --offline --frozen-lockfile` in the checkout.
+- **Tests:** `python3 -I tests/test_openbot_deps.py` (offline; needs `node`).

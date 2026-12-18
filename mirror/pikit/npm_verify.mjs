@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// Check every package in one or more pnpm lockfiles against the npm registry's
+// Check every package in one or more pnpm or bun lockfiles against the npm registry's
 // own signatures, before anything from them is bundled.
 //
-//   node npm_verify.mjs --lockfile a/pnpm-lock.yaml [--lockfile b/...]
+//   node npm_verify.mjs --lockfile a/pnpm-lock.yaml [--lockfile b/...] [--bunlock c/bun.lock]
 //        --keys npm-registry-keys.json --out report.json
 //        [--extra pnpm@11.28.11 --extra-dir dir]
 //
@@ -27,12 +27,13 @@ import { join } from 'node:path';
 const REGISTRY = 'https://registry.npmjs.org';
 
 function parseArgs(argv) {
-  const a = { lockfile: [], extra: [], keys: '', out: '', extraDir: '', concurrency: 16 };
+  const a = { lockfile: [], bunlock: [], extra: [], keys: '', out: '', extraDir: '', concurrency: 16 };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
     const v = argv[++i];
     if (v === undefined) throw new Error(`missing value for ${k}`);
     if (k === '--lockfile') a.lockfile.push(v);
+    else if (k === '--bunlock') a.bunlock.push(v);
     else if (k === '--extra') a.extra.push(v);
     else if (k === '--keys') a.keys = v;
     else if (k === '--out') a.out = v;
@@ -40,7 +41,8 @@ function parseArgs(argv) {
     else if (k === '--concurrency') a.concurrency = Number(v);
     else throw new Error(`unknown argument ${k}`);
   }
-  if (!a.keys || !a.out || (!a.lockfile.length && !a.extra.length)) throw new Error('need --keys, --out and --lockfile or --extra');
+  if (!a.keys || !a.out || (!a.lockfile.length && !a.bunlock.length && !a.extra.length))
+    throw new Error('need --keys, --out and --lockfile, --bunlock or --extra');
   if (a.extra.length && !a.extraDir) throw new Error('--extra needs --extra-dir');
   return a;
 }
@@ -79,6 +81,58 @@ export function parseLockfile(text) {
   }
   if (cur && !cur.integrity) throw new Error(`no integrity for ${cur.key}`);
   if (!out.length) throw new Error('lockfile lists no packages');
+  return out;
+}
+
+// bun.lock (text lockfile v1+): JSON with trailing commas. Each `packages` entry is
+// [ "name@version", registry, {meta}, "sha512-..." ] for a registry package, or a
+// one-element [ "name@workspace:path" ] for a workspace. Only the default registry
+// (empty string) or registry.npmjs.org is accepted; git, tarball, file and link
+// entries are refused rather than guessed at. The real package name comes from the
+// spec, so aliases ("x": ["typescript@7.0.2", ...]) resolve to what is fetched.
+export function stripTrailingCommas(text) {
+  let out = '';
+  let inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      out += c;
+      if (c === '\\') out += text[++i] ?? '';
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    if (c === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === '}' || text[j] === ']') continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+export function parseBunLock(text) {
+  const j = JSON.parse(stripTrailingCommas(text));
+  if (typeof j.lockfileVersion !== 'number' || j.lockfileVersion < 1) throw new Error(`unsupported bun.lock version: ${j.lockfileVersion}`);
+  if (!j.packages || typeof j.packages !== 'object') throw new Error('bun.lock has no packages section');
+  const out = [];
+  for (const [key, ent] of Object.entries(j.packages)) {
+    if (!Array.isArray(ent) || typeof ent[0] !== 'string') throw new Error(`cannot parse bun.lock entry ${key}`);
+    const spec = ent[0];
+    const at = spec.lastIndexOf('@');
+    if (at <= 0) throw new Error(`cannot parse bun.lock spec ${spec}`);
+    const name = spec.slice(0, at);
+    const version = spec.slice(at + 1);
+    if (version.startsWith('workspace:') && ent.length === 1) continue;
+    if (!/^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]*)?$/.test(version)) throw new Error(`not a registry version: ${key} -> ${spec}`);
+    const reg = ent[1];
+    if (!(reg === '' || reg === 'https://registry.npmjs.org/' || reg === 'https://registry.npmjs.org')) throw new Error(`${spec}: registry ${JSON.stringify(reg)} is not npmjs`);
+    const integrity = ent[3];
+    if (typeof integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(integrity)) throw new Error(`no sha512 integrity for ${spec}`);
+    out.push({ key, name, version, integrity });
+  }
+  if (!out.length) throw new Error('bun.lock lists no packages');
   return out;
 }
 
@@ -135,8 +189,12 @@ async function main() {
   const keys = await loadKeys(a.keys);
 
   const wanted = new Map(); // name@version -> entry
-  for (const lf of a.lockfile) {
-    for (const p of parseLockfile(readFileSync(lf, 'utf8'))) {
+  const parsed = [
+    ...a.lockfile.map((lf) => parseLockfile(readFileSync(lf, 'utf8'))),
+    ...a.bunlock.map((lf) => parseBunLock(readFileSync(lf, 'utf8'))),
+  ];
+  for (const list of parsed) {
+    for (const p of list) {
       const id = `${p.name}@${p.version}`;
       const prev = wanted.get(id);
       if (prev && prev.integrity !== p.integrity) throw new Error(`${id}: lockfiles disagree on integrity`);

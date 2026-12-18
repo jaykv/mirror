@@ -1,0 +1,16 @@
+{
+ "_comment": "Settings for openbot_deps.py (the OpenBot offline dependency bundle).",
+ "upstream": "https://github.com/CopilotKit/OpenBot",
+ "track": {
+  "branch": "main",
+  "release_tag_pattern": "^v(\\d+)\\.(\\d+)\\.(\\d+)$"
+ },
+ "lockfile": "bun.lock",
+ "tag_prefix": "openbot",
+ "bun_targets": ["linux-x64", "linux-aarch64", "darwin-x64", "darwin-aarch64", "windows-x64", "windows-aarch64"],
+ "allowed_hosts": [
+  "github.com",
+  "registry.npmjs.org"
+ ],
+ "max_asset_bytes": 2147483000
+}
