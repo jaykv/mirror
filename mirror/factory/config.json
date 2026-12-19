@@ -1,0 +1,31 @@
+{
+ "_comment": "Settings for factory_deps.py (the Software Factory offline dependency bundle).",
+ "upstream": "https://github.com/agentrail-co/software-factory",
+ "track": {
+  "branch": "main",
+  "release_tag_pattern": "^v(\\d+)\\.(\\d+)\\.(\\d+)$"
+ },
+ "lockfile": "bun.lock",
+ "tag_prefix": "software-factory",
+ "bun_targets": ["linux-x64", "linux-aarch64", "darwin-x64", "darwin-aarch64", "windows-x64", "windows-aarch64"],
+ "go_modules": ["go/factory-net", "go/cel-wasm", "spikes/cel/suite"],
+ "go_proxy": "https://proxy.golang.org",
+ "go_sumdb": "sum.golang.org",
+ "go_toolchain_targets": ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64"],
+ "gitleaks_script": "scripts/ci/install-gitleaks.sh",
+ "gitleaks_release_url": "https://github.com/gitleaks/gitleaks/releases/download/v{version}/{asset}",
+ "test": {
+  "bun": [["bun", "run", "web:build"],
+          ["bun", "packages/cli/src/bin.ts", "validate"],
+          ["bun", "packages/cli/src/bin.ts", "simulate", "--title", "Fix typo in README"]],
+  "go": [["go", "build", "./..."],
+         ["go", "test", "-count=1", "-run", "^$", "./..."]]
+ },
+ "allowed_hosts": [
+  "github.com",
+  "registry.npmjs.org",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com"
+ ],
+ "max_asset_bytes": 2147483000
+}

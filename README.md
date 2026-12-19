@@ -214,3 +214,57 @@ have their own lockfiles and are not covered.
   `BUN_INSTALL_CACHE_DIR` to `openbot-deps\cache` and run
   `bun install --offline --frozen-lockfile` in the checkout.
 - **Tests:** `python3 -I tests/test_openbot_deps.py` (offline; needs `node`).
+
+## Software Factory offline dependencies (`software-factory-YYMMDD`)
+
+`.github/workflows/software-factory-deps.yml` (daily at 07:37 UTC) does the same
+for [agentrail-co/software-factory](https://github.com/agentrail-co/software-factory)
+(Apache-2.0), covering what its quickstart needs: the root bun workspace (every
+package under `packages/`, `apps/` and `spikes/`), the Go modules in
+`go/factory-net`, `go/cel-wasm` and `spikes/cel/suite`, and the gitleaks
+scanner its local gates use. With the bundle, `bun install`,
+`bun run web:build`, `factory validate`, `factory simulate` and `go build` work
+offline.
+
+- **What it covers:** Software Factory's `main` and its newest `vX.Y.Z` tag. A
+  release is made only when their inputs (`bun.lock`, each Go module's `go.mod`
+  and `go.sum`, and the gitleaks version and checksums pinned in
+  `scripts/ci/install-gitleaks.sh`) are not already covered by an earlier
+  `software-factory-*` release.
+- **Release assets:** `software-factory-deps-YYMMDD.tar.gz` (bun's cache for
+  every lockfile package on Linux glibc, macOS and Windows, x64 and arm64; a Go
+  module download cache for the Go modules; `install-offline.sh` and checksums
+  of every cache file), the bun release it pins as `bun-<version>-<target>.tgz`
+  and the Go toolchain its `go.mod` files ask for as `go<version>-<target>.zip`,
+  six targets each, gitleaks as `gitleaks_<version>_<target>.tar.gz` for the
+  platforms upstream pins (Linux x64, macOS arm64), `manifest.json`, a
+  CycloneDX SBOM (`sbom.cdx.json`) and `SHA256SUMS`. Take only your platform's
+  files.
+- **Checks:** npm packages and bun as for OpenBot (registry signatures by
+  pinned keys, lifecycle scripts off, registry forced to npmjs). Go modules and
+  the Go toolchains come from `proxy.golang.org` and are checked against
+  `go.sum` and the Go checksum database. gitleaks must match the sha256 that
+  upstream's installer pins. The archive is then installed, the web UI built,
+  `factory validate` and `factory simulate` run, and each Go module built and
+  its tests compiled with the bundled toolchain, as an unprivileged user with
+  networking off, before anything is published.
+- **To use it offline** (Linux or macOS; Node.js 24 and a Go 1.21+ `go` command
+  are not included):
+
+  ```sh
+  sha256sum -c SHA256SUMS --ignore-missing
+  tar -xzf software-factory-deps-YYMMDD.tar.gz
+  ./software-factory-deps/install-offline.sh --assets . /path/to/software-factory   # dir holding your bun, go and gitleaks files
+  . ./software-factory-deps/env.sh
+  cd /path/to/software-factory && bun run web:build
+  ```
+
+  The script checks the bundle's files and caches, refuses a checkout whose
+  `bun.lock` or `go.sum` files the bundle doesn't cover, unpacks bun and
+  gitleaks, adds your platform's Go toolchain to the Go cache, and writes
+  `env.sh`, which sets `BUN_INSTALL_CACHE_DIR`, `GOPROXY` (to the bundled Go
+  cache, with `GOSUMDB=off` since `go.sum` is complete), `GOTOOLCHAIN=auto` and
+  `FACTORY_GITLEAKS_PATH`. Not covered: Node.js itself, the macOS app's native
+  build (electrobun) and the iOS app's native toolchain, Docker runner images,
+  the npm lockfile under `spikes/cel`, and musl or wasm package variants.
+- **Tests:** `python3 -I tests/test_factory_deps.py` (offline).
