@@ -65,6 +65,11 @@ def load_config(path):
     return CONFIG
 
 
+def tool_vendor():
+    """Who made a bundle, for SBOMs: the repository running the workflow (a fork names itself)."""
+    return os.environ.get("GITHUB_REPOSITORY") or "binary-mirror"
+
+
 def sha256_file(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -366,7 +371,7 @@ def sbom(packages, refs):
             "timestamp": now_iso(),
             "component": {"type": "application", "name": "pi-kit",
                           "version": ",".join(sorted({str(r.get("version")) for r in refs}))},
-            "tools": [{"vendor": "jaykv/mirror", "name": "pikit_deps.py"}],
+            "tools": [{"vendor": tool_vendor(), "name": "pikit_deps.py"}],
         },
         "components": comps,
     }
@@ -433,7 +438,7 @@ def cmd_build(a):
         if os.path.isdir(os.path.join(s, "patches")):
             shutil.copytree(os.path.join(s, "patches"), os.path.join(scratch, "patches"))
         with open(os.path.join(scratch, "pnpm-workspace.yaml"), "a", encoding="utf-8") as f:
-            f.write("\n# added by jaykv/mirror: fetch prebuilt binaries for every platform\n"
+            f.write("\n# added by pikit_deps.py: fetch prebuilt binaries for every platform\n"
                     "supportedArchitectures:\n"
                     f"  os: {json.dumps(arch['os'])}\n  cpu: {json.dumps(arch['cpu'])}\n"
                     f"  libc: {json.dumps(arch['libc'])}\n")

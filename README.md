@@ -268,3 +268,103 @@ offline.
   build (electrobun) and the iOS app's native toolchain, Docker runner images,
   the npm lockfile under `spikes/cel`, and musl or wasm package variants.
 - **Tests:** `python3 -I tests/test_factory_deps.py` (offline).
+
+## zeroshot releases and offline dependencies (`zeroshot-YYMMDD`)
+
+`.github/workflows/zeroshot-deps.yml` (daily at 07:57 UTC) mirrors each release
+of [the-open-engine/zeroshot](https://github.com/the-open-engine/zeroshot) (MIT)
+with what it ships and what its source needs to build, for personal offline use.
+
+- **What it covers:** zeroshot's newest `vX.Y.Z` tag. A release is made once per
+  zeroshot version, and only after upstream has finished publishing all of it
+  (GitHub release, npm package, Python wheels, Helm chart); until then the
+  workflow logs what is still missing and tries again the next day.
+- **Release assets:**
+  - the native archives (`zeroshot` and its `restic` sidecar) for Linux musl
+    x64/arm64, macOS x64/arm64 and Windows x64, the four managed skill files,
+    and upstream's own checksum list as `zeroshot-vX.Y.Z-SHA256SUMS`;
+  - the Python SDK wheels for the same five platforms, and the npm package
+    `@the-open-engine-company/zeroshot` as `the-open-engine-company-zeroshot-X.Y.Z.tgz`;
+  - the target Helm chart, `zeroshot-target-X.Y.Z.tgz`;
+  - `zeroshot-vX.Y.Z-source.tar.gz`, a `git archive` of the tag;
+  - `zeroshot-deps-YYMMDD.tar.gz`: the Rust crates the release's `Cargo.lock`
+    needs (`cargo vendor`, all platforms, including its one git dependency) and
+    an npm cache for its `package-lock.json` and `ui/package-lock.json` (every
+    platform's optional packages included), with `install-offline.sh`;
+  - `manifest.json`, a CycloneDX SBOM (`sbom.cdx.json`) and `SHA256SUMS`.
+- **The container image** (`ghcr.io/the-open-engine/zeroshot-target`, about
+  1.2 GB) is built into a tar that is both an OCI image layout and a
+  `docker save` archive (`zeroshot-target-X.Y.Z-linux-amd64.oci.tar`, for
+  `docker load -i`). It is **left out while this repository is public**: the
+  image ships Claude Code, GitHub Copilot CLI and the Antigravity CLI, whose
+  licences give no right to redistribute them. It is included when the
+  repository is private, or when `"allow_public_redistribution": true` is set
+  under `image` in `mirror/zeroshot/config.json`. Dry runs always build and test
+  it, and publish nothing.
+- **Checks:** the native archives and skills must match upstream's
+  `SHA256SUMS`; each wheel must match PyPI's sha256 (or come from upstream's
+  `zeroshot-python-vX.Y.Z_1` release when PyPI does not have it) and carry
+  byte-identical `zeroshot` and `restic` executables to the native archive for
+  its platform; the npm package and every npm lockfile package must carry a
+  valid npm registry signature by a key pinned in
+  `mirror/pikit/npm-registry-keys.json`; the chart and image are fetched by
+  digest, every blob is checked against its digest, and their labels must name
+  the release version and the tag's commit; cargo checks every crate against
+  `Cargo.lock`, and every npm tarball in the cache must match its lockfile
+  integrity. Then, as an unprivileged user with networking off, the bundle is
+  installed, the native, npm and wheel executables must report the release
+  version, and the web UI and the zeroshot CLI are built from the source with
+  `cargo build --offline --locked`. The chart is rendered with `helm template`,
+  and the image (when bundled) is loaded and run with networking off.
+- **To use it offline** (Linux or macOS; download the files you need,
+  `install-offline.sh` and `SHA256SUMS` into one directory):
+
+  ```sh
+  sha256sum -c SHA256SUMS --ignore-missing
+  tar -xzf zeroshot-deps-YYMMDD.tar.gz
+  ./zeroshot-deps/install-offline.sh --assets . [--npm-prefix ~/.local] [/path/to/zeroshot-source]
+  . ./zeroshot-deps/env.sh
+  zeroshot --version
+  ```
+
+  The script checks the bundle and the files it uses, unpacks your platform's
+  native archive into `zeroshot-deps/bin`, and writes `env.sh` (zeroshot on
+  `PATH`, npm's cache set to the bundled one). `--npm-prefix` also installs the
+  npm package there, with the native executables and the agent skills, as
+  `npm install --global` would. Given the release's source (the tag checkout, or
+  `zeroshot-vX.Y.Z-source.tar.gz` unpacked), it refuses lockfiles the bundle
+  doesn't cover and writes `.cargo/config.toml` there to use the bundled
+  crates; then `npm --prefix ui ci --ignore-scripts`, `npm --prefix ui run build`
+  and `cargo build --offline --locked -p zeroshot --features ui` work offline.
+  Python: `pip install --no-index <wheel>`. Helm: `helm install <name>
+  zeroshot-target-X.Y.Z.tgz`, with the image loaded into a registry the cluster
+  can pull from. Not covered: the Rust toolchain and Node.js themselves, the
+  `world/` app and its own lockfiles, the docs site's Python requirements, test
+  fixtures' lockfiles, and the image for arm64 (upstream publishes amd64 only).
+- **Tests:** `python3 -I tests/test_zeroshot_deps.py` (offline; needs `node`).
+
+## Running it in your own fork
+
+Every workflow here runs unchanged in a fork or copy: they name no owner or
+repository (they use `GITHUB_REPOSITORY`), need no secrets besides the built-in
+`GITHUB_TOKEN`, and publish releases to the repository they run in.
+
+1. Fork the repository, then open the fork's **Actions** tab and enable
+   workflows. GitHub keeps scheduled workflows off in a new fork until you do,
+   and turns them off again in a public repository after 60 days without
+   activity.
+2. Under **Settings → Actions → General**, allow Actions to run (the workflows
+   ask for `contents: write` themselves; an organization policy that caps the
+   token at read-only stops them from publishing).
+3. To run only some of them, disable the others in the Actions tab.
+4. The first run of each workflow finds no earlier releases, so it publishes
+   the current upstream version (the dependency bundles are 1 to 2 GB each).
+   Start with `dry_run` from **Run workflow** if you want to see a run first.
+
+Forks of a public repository are public, so the products and assets that are
+only published from a private repository (Claude Desktop, Codex Desktop, the
+zeroshot container image) stay off in a fork. To carry them, use a private
+copy (for example, a clone pushed into a new private
+repository), or set `allow_public_redistribution` in the config if you have
+decided that's acceptable. Turning on **immutable releases** (Settings →
+General → Releases) is recommended in a fork too.

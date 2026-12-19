@@ -1,0 +1,64 @@
+{
+ "_comment": "Settings for zeroshot_deps.py (zeroshot release mirror and offline dependency bundle).",
+ "upstream": "https://github.com/the-open-engine/zeroshot",
+ "release_download": "https://github.com/the-open-engine/zeroshot/releases/download",
+ "track": {
+  "release_tag_pattern": "^v(\\d+)\\.(\\d+)\\.(\\d+)$"
+ },
+ "tag_prefix": "zeroshot",
+ "archive_targets": [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc"
+ ],
+ "skills": ["zeroshot-skill.md", "zeroshot-memory-init-skill.md", "zeroshot-graph-design-skill.md", "zeroshot-plan-skill.md"],
+ "npm_package": "@the-open-engine-company/zeroshot",
+ "python": {
+  "pypi_project": "the-open-engine-zeroshot",
+  "dist_name": "the_open_engine_zeroshot",
+  "version": "{version}.post1",
+  "github_tag": "zeroshot-python-v{version}_1",
+  "wheels": {
+   "manylinux_2_17_x86_64": "x86_64-unknown-linux-musl",
+   "manylinux_2_17_aarch64": "aarch64-unknown-linux-musl",
+   "macosx_11_0_x86_64": "x86_64-apple-darwin",
+   "macosx_11_0_arm64": "aarch64-apple-darwin",
+   "win_amd64": "x86_64-pc-windows-msvc"
+  }
+ },
+ "chart": {
+  "registry": "ghcr.io",
+  "repository": "the-open-engine/charts/zeroshot-target",
+  "name": "zeroshot-target"
+ },
+ "image": {
+  "registry": "ghcr.io",
+  "repository": "the-open-engine/zeroshot-target",
+  "platform": {"os": "linux", "architecture": "amd64"},
+  "redistribution": "bundles-proprietary-software",
+  "allow_public_redistribution": false,
+  "_why": "The image ships Claude Code, GitHub Copilot CLI and the Antigravity CLI, whose licences give no right to redistribute them. It is only published from a private repository, or when allow_public_redistribution is set to true."
+ },
+ "cargo_lockfiles": ["Cargo.lock"],
+ "npm_lockfiles": ["package-lock.json", "ui/package-lock.json"],
+ "test": {
+  "npm": [["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+          ["npm", "--prefix", "ui", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+          ["npm", "--prefix", "ui", "run", "build"]],
+  "cargo": [["cargo", "build", "--offline", "--locked", "--package", "zeroshot", "--bin", "zeroshot",
+             "--no-default-features", "--features", "ui"]]
+ },
+ "allowed_hosts": [
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "registry.npmjs.org",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "ghcr.io",
+  "pkg-containers.githubusercontent.com"
+ ],
+ "max_asset_bytes": 2147483000
+}

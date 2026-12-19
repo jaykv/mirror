@@ -1,0 +1,159 @@
+name: zeroshot-deps
+
+# Daily: when the-open-engine/zeroshot has a vX.Y.Z release that no earlier
+# zeroshot-YYMMDD release covers, and upstream has finished publishing all of it
+# (GitHub release, npm, Python wheels, Helm chart), mirror it for personal
+# offline use: the native archives, wheels, npm package, Helm chart, source, and
+# a dependency bundle (cargo vendor + npm cache) to build it from source. The
+# container image is added only where config.json allows it (see the README).
+#
+# Supply chain: no third-party actions (plain git, curl and the runner's tools).
+# Release files must match upstream's SHA256SUMS, wheels must match PyPI and
+# carry the same executables as the native archives, npm packages must carry the
+# npm registry's signature by a pinned key, chart and image must match their OCI
+# digests and name the release commit, and cargo checks every crate against
+# Cargo.lock. The bundle is then installed and built as an unprivileged user with
+# networking off and no token, so nothing downloaded runs where it could publish.
+
+on:
+  schedule:
+    - cron: "57 7 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Publish even if this zeroshot version is already mirrored"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and test everything (the container image too), but create no release"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: zeroshot-deps
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Install Node 24 from nodejs.org (checked against SHASUMS256)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          v=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -I -c 'import json,sys; print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith("v24.")))')
+          f="node-$v-linux-x64.tar.xz"
+          curl -fsSLO "https://nodejs.org/dist/$v/$f"
+          curl -fsSL "https://nodejs.org/dist/$v/SHASUMS256.txt" | grep " $f\$" | sha256sum -c -
+          sudo tar -xJf "$f" -C /opt
+          sudo ln -sfn "/opt/node-$v-linux-x64" /opt/node24
+          echo /opt/node24/bin >> "$GITHUB_PATH"
+          rm -f "$f"
+
+      - name: Offline self-tests
+        working-directory: ${{ runner.temp }}
+        run: python3 -I -W ignore src/tests/test_zeroshot_deps.py
+
+      - name: Compare the newest upstream release with mirrored releases
+        id: plan
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_FORCE: ${{ inputs.force }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(plan --repo "$GITHUB_REPOSITORY" --out plan.json)
+          if [ "${IN_FORCE:-false}" = "true" ]; then args+=(--force); fi
+          if [ "${IN_DRY_RUN:-false}" = "true" ]; then args+=(--include-image); fi
+          python3 -I src/mirror/zeroshot_deps.py "${args[@]}"
+
+      - name: Install the Rust toolchain zeroshot pins (rustup, checked against its published sha256)
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          TOOLCHAIN: ${{ steps.plan.outputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          [[ "$TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected toolchain '$TOOLCHAIN'"; exit 1; }
+          u=https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+          curl -fsSLo rustup-init "$u"
+          echo "$(curl -fsSL "$u.sha256" | cut -d' ' -f1)  rustup-init" | sha256sum -c -
+          chmod +x rustup-init
+          sudo install -d -o "$(id -u)" -g "$(id -g)" /opt/rustup /opt/cargo
+          RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo ./rustup-init -y --no-modify-path --profile minimal \
+            --default-toolchain "$TOOLCHAIN" --component clippy,rustfmt
+          chmod -R a+rX /opt/rustup /opt/cargo
+          rm -f rustup-init
+          echo /opt/cargo/bin >> "$GITHUB_PATH"
+          echo RUSTUP_HOME=/opt/rustup >> "$GITHUB_ENV"
+
+      - name: Download, verify and build the bundle
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        run: python3 -I src/mirror/zeroshot_deps.py build --plan plan.json --work work
+
+      - name: Offline install, run and source build (unprivileged user, networking off)
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          sudo useradd --create-home --shell /bin/bash zsoffline
+          in=/srv/zeroshot-test
+          sudo mkdir -p "$in/out"
+          sudo cp -r src/mirror plan.json work/src "$in/"
+          for f in work/out/*; do
+            case "$f" in *.oci.tar) ;; *) sudo cp "$f" "$in/out/" ;; esac
+          done
+          sudo chmod -R a+rX "$in"
+          archive=$(ls "$in"/out/zeroshot-deps-*.tar.gz)
+          df -h / | tail -1
+          sudo unshare --net -- bash -c '
+            ip link set lo up
+            cd /home/zsoffline
+            exec runuser -u zsoffline -- env -i HOME=/home/zsoffline PATH=/usr/bin:/bin RUSTUP_HOME=/opt/rustup \
+              python3 -I '"$in"'/mirror/zeroshot_deps.py test --plan '"$in"'/plan.json --archive '"$archive"' \
+                --sources '"$in"'/src --assets-dir '"$in"'/out --work /home/zsoffline/t \
+                --path-extra /opt/node24/bin:/opt/cargo/bin'
+          sudo pkill -KILL -u zsoffline || true
+          sudo rm -rf "$in" /home/zsoffline/t
+
+      - name: Render the Helm chart and run the container image offline
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        run: python3 -I src/mirror/zeroshot_deps.py test-extras --plan plan.json --assets-dir work/out
+
+      - name: Publish the release
+        if: steps.plan.outputs.publish == 'true'
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(publish --plan plan.json --out-dir work/out)
+          if [ "${IN_DRY_RUN:-false}" = "true" ]; then args+=(--dry-run); fi
+          python3 -I src/mirror/zeroshot_deps.py "${args[@]}"

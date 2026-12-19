@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Check every package in one or more pnpm or bun lockfiles against the npm registry's
+// Check every package in one or more pnpm, bun or npm lockfiles against the npm registry's
 // own signatures, before anything from them is bundled.
 //
 //   node npm_verify.mjs --lockfile a/pnpm-lock.yaml [--lockfile b/...] [--bunlock c/bun.lock]
+//        [--npmlock d/package-lock.json]
 //        --keys npm-registry-keys.json --out report.json
 //        [--extra pnpm@11.28.11 --extra-dir dir]
 //
@@ -27,13 +28,14 @@ import { join } from 'node:path';
 const REGISTRY = 'https://registry.npmjs.org';
 
 function parseArgs(argv) {
-  const a = { lockfile: [], bunlock: [], extra: [], keys: '', out: '', extraDir: '', concurrency: 16 };
+  const a = { lockfile: [], bunlock: [], npmlock: [], extra: [], keys: '', out: '', extraDir: '', concurrency: 16 };
   for (let i = 2; i < argv.length; i++) {
     const k = argv[i];
     const v = argv[++i];
     if (v === undefined) throw new Error(`missing value for ${k}`);
     if (k === '--lockfile') a.lockfile.push(v);
     else if (k === '--bunlock') a.bunlock.push(v);
+    else if (k === '--npmlock') a.npmlock.push(v);
     else if (k === '--extra') a.extra.push(v);
     else if (k === '--keys') a.keys = v;
     else if (k === '--out') a.out = v;
@@ -41,8 +43,8 @@ function parseArgs(argv) {
     else if (k === '--concurrency') a.concurrency = Number(v);
     else throw new Error(`unknown argument ${k}`);
   }
-  if (!a.keys || !a.out || (!a.lockfile.length && !a.bunlock.length && !a.extra.length))
-    throw new Error('need --keys, --out and --lockfile, --bunlock or --extra');
+  if (!a.keys || !a.out || (!a.lockfile.length && !a.bunlock.length && !a.npmlock.length && !a.extra.length))
+    throw new Error('need --keys, --out and --lockfile, --bunlock, --npmlock or --extra');
   if (a.extra.length && !a.extraDir) throw new Error('--extra needs --extra-dir');
   return a;
 }
@@ -136,6 +138,39 @@ export function parseBunLock(text) {
   return out;
 }
 
+// package-lock.json (lockfileVersion 2 or 3): every `packages` entry except the root
+// and workspace links must resolve to a registry.npmjs.org tarball and carry a sha512
+// integrity. The package name is the entry's own `name` (set for aliases), else the
+// path after the last `node_modules/`. Git, file and other tarball sources are refused.
+export function parseNpmLock(text) {
+  const j = JSON.parse(text);
+  if (j.lockfileVersion !== 2 && j.lockfileVersion !== 3) throw new Error(`unsupported package-lock version: ${j.lockfileVersion}`);
+  if (!j.packages || typeof j.packages !== 'object') throw new Error('package-lock.json has no packages section');
+  const out = [];
+  for (const [key, ent] of Object.entries(j.packages)) {
+    if (key === '' || ent.link) continue;
+    const idx = key.lastIndexOf('node_modules/');
+    if (idx < 0) {
+      if (!ent.resolved) continue; // a workspace folder
+      throw new Error(`${key}: not under node_modules but resolved to ${ent.resolved}`);
+    }
+    const name = ent.name || key.slice(idx + 'node_modules/'.length);
+    const version = ent.version;
+    if (!/^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]*)?$/.test(version || '')) throw new Error(`not a registry version: ${key} -> ${version}`);
+    let u;
+    try {
+      u = new URL(ent.resolved || '');
+    } catch {
+      throw new Error(`${key}: no registry tarball (${ent.resolved})`);
+    }
+    if (u.protocol !== 'https:' || u.host !== 'registry.npmjs.org') throw new Error(`${key}: ${ent.resolved} is not on registry.npmjs.org`);
+    if (typeof ent.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(ent.integrity)) throw new Error(`no sha512 integrity for ${key}`);
+    out.push({ key, name, version, integrity: ent.integrity, resolved: ent.resolved });
+  }
+  if (!out.length) throw new Error('package-lock.json lists no packages');
+  return out;
+}
+
 async function getJson(url, accept) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -192,6 +227,7 @@ async function main() {
   const parsed = [
     ...a.lockfile.map((lf) => parseLockfile(readFileSync(lf, 'utf8'))),
     ...a.bunlock.map((lf) => parseBunLock(readFileSync(lf, 'utf8'))),
+    ...a.npmlock.map((lf) => parseNpmLock(readFileSync(lf, 'utf8'))),
   ];
   for (const list of parsed) {
     for (const p of list) {

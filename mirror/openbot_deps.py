@@ -261,7 +261,7 @@ def sbom(packages, refs):
             "timestamp": common.now_iso(),
             "component": {"type": "application", "name": "openbot",
                           "version": ",".join(sorted({str(r.get("version")) for r in refs}))},
-            "tools": [{"vendor": "jaykv/mirror", "name": "openbot_deps.py"}],
+            "tools": [{"vendor": common.tool_vendor(), "name": "openbot_deps.py"}],
         },
         "components": comps,
     }

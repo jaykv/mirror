@@ -385,7 +385,7 @@ def sbom(npm_packages, go, gitleaks, refs):
     doc = ob.sbom(npm_packages, refs)
     doc["metadata"]["component"]["name"] = "software-factory"
     doc["metadata"]["component"]["version"] = ",".join(sorted({r["commit"][:12] for r in refs}))
-    doc["metadata"]["tools"] = [{"vendor": "jaykv/mirror", "name": "factory_deps.py"}]
+    doc["metadata"]["tools"] = [{"vendor": common.tool_vendor(), "name": "factory_deps.py"}]
     for m in (go or {}).get("modules", []):
         purl = f"pkg:golang/{m['path']}@{m['version']}"
         doc["components"].append({"type": "library", "bom-ref": purl, "name": m["path"], "version": m["version"],
