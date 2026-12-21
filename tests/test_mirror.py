@@ -303,5 +303,131 @@ class VersionGate(unittest.TestCase):
         self.assertIsNone(re.fullmatch(pat, "v1.0.6;rm -rf"))
 
 
+class Tern(unittest.TestCase):
+    """Signed build manifests, checked as Tern's installers check them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp()
+        k = os.path.join(cls.d, "k.pem")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                        "-out", k], check=True, capture_output=True)
+        cls.key = k
+        cls.pem = subprocess.run(["openssl", "pkey", "-in", k, "-pubout"], check=True,
+                                 capture_output=True, text=True).stdout
+        cls.P = dict(mirror.CONFIG["products"]["tern"], release_keys=[cls.pem],
+                     release_key_spki_sha256=[mirror._spki_sha256(cls.pem)],
+                     targets=["linux-x86_64", "windows-x86_64", "macos-arm64"])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.d)
+
+    def _sign(self, data, key=None):
+        msg = os.path.join(self.d, "msg")
+        with open(msg, "wb") as f:
+            f.write(mirror.TERN_CONTEXT + data)
+        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", key or self.key, msg],
+                              check=True, capture_output=True).stdout
+
+    FILES = [("linux", "x86_64", "archive", "Tern-1.0.1-linux-x86_64.tar.gz"),
+             ("linux", "x86_64", "symbols", "Tern-1.0.1-linux-x86_64-symbols.tar.gz"),
+             ("windows", "x86_64", "archive", "Tern-1.0.1-windows-x86_64.zip"),
+             ("windows", "x86_64", "installer", "Tern-1.0.1-windows-x86_64-setup.exe"),
+             ("macos", "arm64", "archive", "Tern-1.0.1-macos-arm64.zip"),
+             ("macos", "arm64", "installer", "Tern-1.0.1-macos-arm64.dmg"),
+             ("web", "wasm32", "web", "tern-build-manifest.txt")]
+
+    def _manifest(self, extra=b"", files=None):
+        lines = [b"product tern", b"version 1.0.1", b"channel stable", b"source stencil-hq/tern@" + b"a" * 40]
+        for i, (pl, ar, kind, name) in enumerate(files if files is not None else self.FILES):
+            if kind in ("archive", "installer", "symbols"):
+                lines.append(f"file {i:064x} {1000 + i} {pl}-{ar} {name}".encode())
+        lines.append(b"tree " + b"b" * 64 + b" linux-x86_64")
+        return b"\n".join(lines) + b"\n" + extra
+
+    def _net(self, manifest, sig, version="1.0.1"):
+        files = [{"name": n, "kind": k, "platform": pl, "arch": ar, "url": f"/api/products/tern/files/{n}"}
+                 for pl, ar, k, n in self.FILES]
+
+        def gj(url):
+            mirror.check_url(url)
+            return {"build": {"id": "20261220-x", "version": version, "commit": "a" * 40, "files": files},
+                    "file": {"name": "Tern-1.0.1-linux-x86_64.tar.gz"}, "download": "https://build.stencil.so/x"}
+
+        def gb(url, limit=mirror.MAX_TEXT_BYTES):
+            mirror.check_url(url)
+            data = sig if url.endswith(".sig") else manifest
+            self.assertTrue(url.startswith("https://build.stencil.so/web/tern/1.0.1/tern-build-manifest.txt"))
+            return data
+        return mock.patch.multiple(mirror, get_json=gj, get_bytes=gb)
+
+    def test_resolve(self):
+        m = self._manifest()
+        with self._net(m, self._sign(m)):
+            r = mirror.resolve_tern(self.P)
+        self.assertEqual(r["version"], "1.0.1")
+        self.assertEqual(r["upstream_tag"], "v1.0.1")
+        self.assertEqual(r["tern_manifest"]["source_commit"], "a" * 40)
+        names = sorted(x["name"] for x in r["assets"])
+        self.assertEqual(names, ["Tern-1.0.1-linux-x86_64.tar.gz", "Tern-1.0.1-macos-arm64.dmg",
+                                 "Tern-1.0.1-macos-arm64.zip", "Tern-1.0.1-windows-x86_64-setup.exe",
+                                 "Tern-1.0.1-windows-x86_64.zip"])
+        by = {x["key"]: x for x in r["assets"]}
+        self.assertEqual(by["linux-x86_64-tar.gz"]["expect"]["sha256"], f"{0:064x}")
+        self.assertEqual(by["linux-x86_64-tar.gz"]["expect"]["size"], 1000)
+        self.assertEqual(by["macos-arm64-dmg"]["platform"], "darwin")
+        self.assertTrue(by["macos-arm64-dmg"]["platform_verify"])
+        self.assertTrue(by["windows-x86_64-exe"]["platform_verify"])
+        self.assertFalse(by["windows-x86_64-zip"]["platform_verify"])
+        self.assertFalse(by["linux-x86_64-tar.gz"]["platform_verify"])
+
+    def test_bad_signature_or_unpinned_key(self):
+        m = self._manifest()
+        other = os.path.join(self.d, "other.pem")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                        "-out", other], check=True, capture_output=True)
+        with self._net(m, self._sign(m, other)), self.assertRaises(mirror.MirrorError):
+            mirror.resolve_tern(self.P)
+        with self._net(m + b"file " + b"c" * 64 + b" 5 linux-x86_64 x\n", self._sign(m)), \
+                self.assertRaises(mirror.MirrorError):
+            mirror.resolve_tern(self.P)
+        unpinned = dict(self.P, release_key_spki_sha256=["0" * 64])
+        with self._net(m, self._sign(m)), self.assertRaises(mirror.MirrorError):
+            mirror.resolve_tern(unpinned)
+
+    def test_file_missing_from_manifest(self):
+        m = self._manifest(files=[f for f in self.FILES if not f[3].endswith(".dmg")])
+        with self._net(m, self._sign(m)), self.assertRaises(mirror.MirrorError):
+            mirror.resolve_tern(self.P)
+
+    def test_parse_rejects(self):
+        good = self._manifest()
+        mirror.parse_tern_manifest(good)
+        for bad in (good[:-1], good + b"product tern\n", good.replace(b"channel stable", b"channel x"),
+                    good + b"file " + b"0" * 64 + b" 1000 linux-x86_64 Tern-1.0.1-linux-x86_64.tar.gz\n",
+                    good.replace(b"source stencil-hq/tern@", b"source stencil-hq/tern#"),
+                    good + b"later  key\n", good + "\u00e9\n".encode()):
+            with self.assertRaises(mirror.MirrorError):
+                mirror.parse_tern_manifest(bad)
+        self.assertEqual(mirror.parse_tern_manifest(good + b"later key\n")["version"], "1.0.1")
+
+    def test_source_tag_pattern(self):
+        import re
+        src = mirror.CONFIG["products"]["tern"]["source"]
+        self.assertEqual(src["tag_template"].format(*re.fullmatch(src["tag_pattern"], "v1.0.1").groups()), "v1.0.1")
+        self.assertEqual(src["tag_template"].format(*re.fullmatch(src["tag_pattern"], "1.0.1").groups()), "v1.0.1")
+        self.assertIsNone(re.fullmatch(src["tag_pattern"], "v1.0.1;x"))
+
+    def test_asset_url_refreshes_tern_links(self):
+        entry = {"version": "1.0.1"}
+        x = {"name": "Tern-1.0.1-macos-arm64.dmg", "url": "https://build.stencil.so/old"}
+        mirror.tern_current_urls.__defaults__[0].clear()
+        with self._net(b"", b""):
+            self.assertEqual(mirror.asset_url(self.P, entry, x),
+                             "https://build.stencil.so/api/products/tern/files/Tern-1.0.1-macos-arm64.dmg")
+        self.assertEqual(mirror.asset_url(mirror.CONFIG["products"]["hermes"], entry, x), x["url"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

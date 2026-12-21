@@ -5,7 +5,8 @@
     "downloads.claude.ai",
     "hermes-assets.nousresearch.com",
     "persistent.oaistatic.com",
-    "pkg.strawberry.ai"
+    "pkg.strawberry.ai",
+    "build.stencil.so"
   ],
   "max_asset_bytes": 2147483000,
   "user_agent": "binary-mirror/1.0",
@@ -224,6 +225,52 @@
         "branch": "main",
         "name": "berry",
         "fallback_to_branch_head": true
+      }
+    },
+    "tern": {
+      "enabled": true,
+      "display_name": "Tern",
+      "tag_prefix": "tern",
+      "license": "MIT (stencil-hq/tern). Builds also include third-party components under their own licenses (THIRD-PARTY-NOTICES.txt upstream).",
+      "redistribution": "open-source",
+      "resolver": "tern",
+      "origin": "https://build.stencil.so",
+      "product": "tern",
+      "channel": "stable",
+      "probe_target": "linux-x86_64",
+      "targets": [
+        "macos-arm64",
+        "macos-x86_64",
+        "windows-x86_64",
+        "windows-arm64",
+        "linux-x86_64",
+        "linux-arm64",
+        "linux-musl-x86_64",
+        "linux-musl-arm64",
+        "android-arm64",
+        "android-x86_64"
+      ],
+      "kinds": [
+        "archive",
+        "installer"
+      ],
+      "release_keys": [
+        "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2TicY6aI2WCeyXRkWzQi\nGpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWb\nvVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0\nnKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9N\neEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkS\nKM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1\nK94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6Q\nDpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQ\nc6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=\n-----END PUBLIC KEY-----\n"
+      ],
+      "release_key_spki_sha256": [
+        "180505705a13dba0720635eca51042e9c266734d6a060a3b36732fb2d5e97ad2"
+      ],
+      "pins": {
+        "apple_team_id": null,
+        "windows_signer_subject": null
+      },
+      "source": {
+        "git_url": "https://github.com/stencil-hq/tern",
+        "github_repo": "stencil-hq/tern",
+        "branch": "main",
+        "tag_pattern": "v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)",
+        "tag_template": "v{0}",
+        "name": "tern"
       }
     }
   },

@@ -12,6 +12,7 @@ every platform's file, verifies it, and publishes one release per product:
 | Hermes Agent Desktop (NousResearch) | `hermes-YYMMDD` | `hermes-assets.nousresearch.com/releases/stable/index.html` and the channel feeds beside it |
 | Claude Desktop (Anthropic) | `claude-desktop-YYMMDD` | `api.anthropic.com/api/desktop/<platform>/<arch>/<format>/latest` (macOS, Windows) and the signed apt repo `downloads.claude.ai/claude-desktop/apt/stable` (Linux) |
 | Berry Runtime (turing-machines/berry) | `berry-YYMMDD` | Berry's own installer endpoint `pkg.strawberry.ai/install?target=<target>` for `linux-x64`, `darwin-arm64` and `win32-x64`, which redirects to the immutable `/v1/packages/cli/<build>/<target>/files/berry.tar.gz.sha256` of the latest build |
+| Tern (stencil-hq/tern) | `tern-YYMMDD` | Stencil's build service `build.stencil.so`: `/api/products/tern/latest/linux-x86_64?channel=stable` names the newest stable version and lists every file of that build, and `/web/tern/<version>/tern-build-manifest.txt` (+ `.sig`) is the signed list of their SHA-256 sums. Mirrored: the archives and installers for macOS (arm64, x86_64), Windows (x86_64, arm64), Linux glibc and musl (x86_64, arm64) and Android (arm64, x86_64); debug symbols and web-client files are left out |
 | Codex / ChatGPT Desktop (OpenAI) | `codex-desktop-YYMMDD` | Sparkle appcast `persistent.oaistatic.com/codex-app-prod/appcast.xml`, the `latest` DMG/MSIX/deb/rpm links on the same host, and the signed Arch repo there |
 
 `YYMMDD` is the UTC date of the run. A second new build on the same day gets
@@ -51,6 +52,18 @@ the commit in `build.json` is usually not on GitHub. Then the archive is
 `manifest.json` marks it `"matches_bundle": false` with the bundle's own commit
 beside it. It is a source snapshot, not proof of what the build was made from.
 
+Tern's source archive is `tern-v<version>-source.tar.gz`, a `git archive` of
+the upstream tag `v<version>`, and it is kept only if that tag points at the
+commit the signed build manifest names (`source stencil-hq/tern@<commit>`).
+If the tag has moved or is missing, the archive is made from that signed
+commit instead (`tern-<version>-<commit>-source.tar.gz`), after the GitHub
+API confirms the commit is in `stencil-hq/tern@main` history. Either way
+`manifest.json` records the commit and `"matches_bundle": true`. Each Tern
+release also carries the vendor's own `tern-build-manifest.txt` and
+`tern-build-manifest.txt.sig`, so the build can be re-checked later with
+`openssl dgst -sha256 -verify <key> -signature tern-build-manifest.txt.sig`
+over `stencil.build-manifest.v1\n` followed by the manifest.
+
 ## What gets verified
 
 Nothing downloaded is ever executed. A product's release is only created when
@@ -67,6 +80,7 @@ affecting the others, and the run goes red.
 | SHA-512 from the electron-updater channel feed, when the feed exists | Hermes |
 | SHA-256 from Berry's `berry.tar.gz.sha256` (the same check Berry's `install.sh` / `install.ps1` make), then the bundle's `build.json` build must equal the build in the feed URL and every target of one build must name the same source commit | Berry bundles |
 | the TUF trust root inside each Berry bundle (`repository.json`) is pinned by SHA-256 like a signer; a change fails the run until accepted | Berry bundles |
+| Stencil's signed build manifest: RSA/SHA-256 signature over `stencil.build-manifest.v1\n` + manifest with the release key Tern itself pins (SPKI SHA-256 `180505705a13dba0720635eca51042e9c266734d6a060a3b36732fb2d5e97ad2`, from `app/tern/src/signed.rs` and `install.sh` upstream); product, version and stable channel must match; then each file's SHA-256 and size must equal its line in the manifest (the same check Tern's `install.sh` / `install.ps1` and updater make). The manifest is fetched again at publish time and must be byte-identical to the one planned from | Tern |
 | `codesign --verify --deep --strict`, notarization (`--check-notarization -R=notarized`), Team ID, on a macOS runner | every `.dmg` / `.zip` |
 | `Get-AuthenticodeSignature` (falls back to `signtool verify /pa` for MSIX), signer subject, on a Windows runner | every `.exe` / `.msix` / `.msixbundle` |
 | the bytes published are the same bytes the macOS/Windows runner verified (SHA-256 match) | darwin / win32 files |
@@ -103,6 +117,9 @@ signer-pin check. After checking the change, re-run with
 
 - **Hermes**: MIT licensed (`NousResearch/hermes-agent`), so a public mirror
   is fine (keep the license and attribution).
+- **Tern**: MIT licensed (`stencil-hq/tern`, Stencil Labs, Inc.); its builds
+  also include third-party components under their own licenses
+  (`THIRD-PARTY-NOTICES.txt` upstream).
 - **Claude Desktop**: proprietary. Anthropic's terms grant use rights only
   and no right to redistribute the app.
 - **Codex / ChatGPT Desktop**: proprietary. OpenAI's Terms of Use say users

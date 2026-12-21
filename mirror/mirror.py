@@ -644,8 +644,217 @@ def inspect_berry_bundle(path, limit=1024 * 1024):
             "tuf_root_sha256": root_sha}
 
 
+# --------------------------------------------------------------------------
+# Tern (stencil-hq/tern): builds live on Stencil's build service, and every
+# build carries a manifest signed with Stencil's release key that lists each
+# file's SHA-256 and size and the source commit. This is the same check Tern's
+# installers and updater make (install.sh, app/tern/src/signed.rs upstream).
+# --------------------------------------------------------------------------
+
+TERN_CONTEXT = b"stencil.build-manifest.v1\n"
+TERN_MANIFEST_MAX = 64 * 1024
+TERN_SIGNATURE_MAX = 1024
+TERN_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
+TERN_TARGET_RE = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*-(arm64|x86_64|universal|wasm32)")
+TERN_FILE_RE = re.compile(r"[A-Za-z0-9._+-]{1,200}")
+TERN_PLATFORMS = {"macos": "darwin", "windows": "win32", "linux": "linux", "linux-musl": "linux",
+                  "android": "android"}
+TERN_EXTS = ((".tar.gz", "tar.gz"), ("-setup.exe", "exe"), (".zip", "zip"), (".dmg", "dmg"), (".apk", "apk"))
+
+
+def parse_tern_manifest(data):
+    """Parse a Stencil build manifest, refusing anything outside its format."""
+    if any(b > 0x7e or (b < 0x20 and b != 0x0a) for b in data):
+        raise MirrorError("tern manifest is not printable ASCII")
+    text = data.decode("ascii")
+    if not text.endswith("\n"):
+        raise MirrorError("tern manifest doesn't end with a newline")
+    single, files, trees = {}, {}, {}
+    for line in text[:-1].split("\n"):
+        f = line.split(" ")
+        if any(x == "" for x in f):
+            raise MirrorError("tern manifest has an empty field or line")
+        key, vals = f[0], f[1:]
+        if key in ("product", "version", "channel", "source"):
+            if len(vals) != 1 or key in single:
+                raise MirrorError(f"tern manifest has a bad or repeated {key} line")
+            single[key] = vals[0]
+        elif key == "file":
+            if len(vals) != 4:
+                raise MirrorError("tern manifest lists an invalid file")
+            sha, size, target, name = vals
+            if not re.fullmatch(r"[0-9a-f]{64}", sha) or not re.fullmatch(r"[1-9][0-9]{0,15}", size) \
+                    or not TERN_TARGET_RE.fullmatch(target) or not TERN_FILE_RE.fullmatch(name):
+                raise MirrorError("tern manifest lists an invalid file")
+            if name in files:
+                raise MirrorError("tern manifest lists a file twice")
+            files[name] = {"sha256": sha, "size": int(size), "target": target}
+        elif key == "tree":
+            if len(vals) != 2 or not re.fullmatch(r"[0-9a-f]{64}", vals[0]) or not TERN_TARGET_RE.fullmatch(vals[1]):
+                raise MirrorError("tern manifest has a malformed tree line")
+            if vals[1] in trees:
+                raise MirrorError("tern manifest lists a tree twice")
+            trees[vals[1]] = vals[0]
+        # other keys are later additions upstream and are skipped, as Tern does
+    for k in ("product", "version", "channel", "source"):
+        if k not in single:
+            raise MirrorError(f"tern manifest has no {k}")
+    m = re.fullmatch(r"([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@([0-9a-f]{40})", single["source"])
+    if not m or not TERN_VERSION_RE.fullmatch(single["version"]) or single["channel"] not in ("stable", "canary"):
+        raise MirrorError("tern manifest has an invalid source, version or channel")
+    if not files:
+        raise MirrorError("tern manifest lists no files")
+    return {"product": single["product"], "version": single["version"], "channel": single["channel"],
+            "source_repo": m.group(1), "source_commit": m.group(2), "files": files, "trees": trees}
+
+
+def _spki_sha256(pem):
+    p = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pem.encode(),
+                       capture_output=True, timeout=60)
+    if p.returncode != 0:
+        raise MirrorError("cannot read a pinned tern release key")
+    return hashlib.sha256(p.stdout).hexdigest()
+
+
+def verify_tern_signature(p, manifest, signature):
+    """RSA PKCS#1 v1.5 / SHA-256 over CONTEXT + manifest with a pinned key.
+    Returns the SPKI SHA-256 of the key that verified it."""
+    keys = p["release_keys"]
+    pins = set(p["release_key_spki_sha256"])
+    work = tempfile.mkdtemp(prefix="mirror-tern-")
+    try:
+        msg, sig = os.path.join(work, "message"), os.path.join(work, "signature")
+        with open(msg, "wb") as f:
+            f.write(TERN_CONTEXT + manifest)
+        with open(sig, "wb") as f:
+            f.write(signature)
+        for i, pem in enumerate(keys):
+            spki = _spki_sha256(pem)
+            if spki not in pins:
+                raise MirrorError(f"tern release key {i} is not pinned by SPKI SHA-256 ({spki})")
+            kp = os.path.join(work, f"key{i}.pem")
+            with open(kp, "w", encoding="ascii") as f:
+                f.write(pem)
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", kp, "-signature", sig, msg],
+                               capture_output=True, timeout=60)
+            if r.returncode == 0:
+                return spki
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    raise MirrorError("tern manifest signature doesn't verify with Stencil's release key")
+
+
+def fetch_tern_manifest(p, version):
+    """Download, verify and parse the signed manifest of one Tern version."""
+    if not TERN_VERSION_RE.fullmatch(version or ""):
+        raise MirrorError(f"bad tern version {version!r}")
+    base = f"{p['origin'].rstrip('/')}/web/{p['product']}/{version}/{p['product']}-build-manifest.txt"
+    data = get_bytes(base, TERN_MANIFEST_MAX)
+    sig = get_bytes(base + ".sig", TERN_SIGNATURE_MAX)
+    if not data or not sig:
+        raise MirrorError("tern manifest or signature is empty")
+    key = verify_tern_signature(p, data, sig)
+    m = parse_tern_manifest(data)
+    if m["product"] != p["product"] or m["version"] != version:
+        raise MirrorError(f"tern manifest is for {m['product']} {m['version']}, not {p['product']} {version}")
+    if m["channel"] != p.get("channel", "stable"):
+        raise MirrorError(f"tern manifest is for the {m['channel']} channel")
+    if m["source_repo"].lower() != p["source"]["github_repo"].lower():
+        raise MirrorError(f"tern manifest names source {m['source_repo']}")
+    m.update({"url": base, "sig_url": base + ".sig", "key_spki_sha256": key,
+              "sha256": hashlib.sha256(data).hexdigest(), "sig_sha256": hashlib.sha256(sig).hexdigest(),
+              "raw": data, "raw_sig": sig})
+    return m
+
+
+def _tern_build_answer(p, version=None):
+    origin, prod, probe = p["origin"].rstrip("/"), p["product"], p["probe_target"]
+    if version:
+        url = f"{origin}/api/products/{prod}/versions/{version}/{probe}"
+    else:
+        url = f"{origin}/api/products/{prod}/latest/{probe}?channel={p.get('channel', 'stable')}"
+    ans = get_json(url)
+    b = ans.get("build") if isinstance(ans, dict) else None
+    if not isinstance(b, dict) or not TERN_VERSION_RE.fullmatch(str(b.get("version", ""))) \
+            or not isinstance(b.get("files"), list):
+        raise MirrorError(f"unexpected answer from {url}")
+    if version and b["version"] != version:
+        raise MirrorError(f"{url} answered {b['version']}, not {version}")
+    return b
+
+
+def _tern_file_url(p, f):
+    u = f.get("url") if isinstance(f, dict) else None
+    if not isinstance(u, str) or not u.startswith("/") or u.startswith("//") or "\\" in u:
+        return None
+    return check_url(p["origin"].rstrip("/") + u)
+
+
+def tern_current_urls(p, version, _cache={}):
+    """name -> download URL from a fresh build-service answer (its links may be short-lived)."""
+    k = (p["origin"], version)
+    if k not in _cache:
+        b = _tern_build_answer(p, version)
+        _cache[k] = {f.get("name"): _tern_file_url(p, f) for f in b["files"] if isinstance(f, dict)}
+    return _cache[k]
+
+
+def resolve_tern(p):
+    b = _tern_build_answer(p)
+    version = b["version"]
+    man = fetch_tern_manifest(p, version)
+    targets, kinds = set(p["targets"]), set(p["kinds"])
+    assets, seen = [], set()
+    for f in b["files"]:
+        if not isinstance(f, dict):
+            continue
+        name, kind = f.get("name"), f.get("kind")
+        target = f"{f.get('platform')}-{f.get('arch')}"
+        if target not in targets or kind not in kinds:
+            continue
+        if not isinstance(name, str) or not TERN_FILE_RE.fullmatch(name) \
+                or not name.startswith(f"Tern-{version}-{target}"):
+            raise MirrorError(f"unexpected tern file name {name!r}")
+        ext = next((k for s, k in TERN_EXTS if name == f"Tern-{version}-{target}{s}"), None)
+        if not ext:
+            raise MirrorError(f"unexpected tern file name {name!r}")
+        signed = man["files"].get(name)
+        if not signed or signed["target"] != target:
+            raise MirrorError(f"{name} is not in the signed manifest for {target}")
+        url = _tern_file_url(p, f)
+        if not url:
+            raise MirrorError(f"{name}: build service gave no usable link")
+        plat = TERN_PLATFORMS.get(f.get("platform"))
+        if not plat:
+            raise MirrorError(f"unknown tern platform {f.get('platform')!r}")
+        verify = (plat == "darwin" and ext in ("zip", "dmg")) or (plat == "win32" and ext == "exe")
+        a = asset(f"{target}-{ext}", name, url, plat, f["arch"], ext, version,
+                  expect={"sha256": signed["sha256"], "size": signed["size"], "source": man["url"]},
+                  platform_verify=verify, tern_target=target, tern_kind=kind)
+        a["fingerprint_key"] = {"sha256": signed["sha256"]}
+        assets.append(a)
+        seen.add(target)
+    missing = targets - seen
+    if missing:
+        raise MirrorError(f"tern {version} has no files for {sorted(missing)}")
+    return {"version": version, "upstream_tag": f"v{version}", "assets": assets,
+            "tern_manifest": {k: man[k] for k in ("url", "sha256", "sig_sha256", "source_commit",
+                                                    "source_repo", "key_spki_sha256", "channel")},
+            "upstream_build_id": b.get("id"), "upstream_commit": b.get("commit")}
+
+
+def asset_url(pconf, entry, x):
+    """URL to download x from now: Tern's build links are re-asked for, the rest are as planned."""
+    if pconf and pconf.get("resolver") == "tern":
+        u = tern_current_urls(pconf, entry["version"]).get(x["name"])
+        if not u:
+            raise MirrorError(f"{x['name']}: build service no longer lists it")
+        return u
+    return x["url"]
+
+
 RESOLVERS = {"claude": resolve_claude, "hermes": resolve_hermes, "codex": resolve_codex,
-             "berry": resolve_berry}
+             "berry": resolve_berry, "tern": resolve_tern}
 
 
 # --------------------------------------------------------------------------
@@ -975,7 +1184,7 @@ def cmd_verify_platform(a):
                 continue
             dest = os.path.join(a.work, f"{pname}--{x['name']}")
             try:
-                info = download(x["url"], dest, x["expect"].get("size"))
+                info = download(asset_url(CONFIG["products"].get(pname), entry, x), dest, x["expect"].get("size"))
                 if plat == "darwin":
                     r = verify_macos_file(dest, x["kind"])
                     if x["expect"].get("sparkle_ed_signature") and r.get("sparkle_public_key"):
@@ -1138,6 +1347,30 @@ def build_source_archive_commit(src, commit, label, out_dir):
     }
 
 
+def _tern_source(pconf, entry, man, out_dir):
+    """Source of the signed build: the upstream tag when it points at the commit the
+    signed manifest names, else that very commit (which must be on the upstream branch)."""
+    want = man["source_commit"]
+    note = {"method": "commit-matches-signed-manifest", "result": "pass", "commit": want,
+            "note": "the signed build manifest names this commit as the build's source"}
+    try:
+        src = build_source_archive(pconf["source"], entry.get("upstream_tag"), entry["version"], out_dir)
+    except MirrorError as e:
+        log(f"tag archive not usable ({e}); archiving the signed commit instead")
+        src = None
+    if src and src["git_commit"] == want:
+        src["verification"].append(note)
+        src["matches_bundle"] = True
+        return src
+    if src:
+        log(f"tag {src['git_tag']} is {src['git_commit']}, signed manifest names {want}; archiving {want}")
+        os.remove(os.path.join(out_dir, src["name"]))
+    src = build_source_archive_commit(dict(pconf["source"], fallback_to_branch_head=False), want,
+                                      f"{entry['version']}-{want[:12]}", out_dir)
+    src["verification"].append(note)
+    return src
+
+
 def _backfill_source(a, plan, entry, pconf):
     repo, tag = plan["repo"], entry["tag"]
     d = os.path.join(a.work, tag + "-backfill")
@@ -1209,11 +1442,27 @@ def cmd_publish(a):
     manifest_assets = []
     problems = []
     gpg_cache = {}
+    tern_man = None
+    if pconf.get("resolver") == "tern":
+        tern_man = fetch_tern_manifest(pconf, entry["version"])
+        if tern_man["sha256"] != entry["tern_manifest"]["sha256"]:
+            raise MirrorError(f"{pname}: signed manifest changed since the plan; run again")
+        for fn, data, kind in (("tern-build-manifest.txt", tern_man["raw"], "signed-manifest"),
+                               ("tern-build-manifest.txt.sig", tern_man["raw_sig"], "signed-manifest-signature")):
+            with open(os.path.join(out_dir, fn), "wb") as f:
+                f.write(data)
+            manifest_assets.append({
+                "key": kind, "name": fn, "platform": "any", "arch": "any", "kind": kind,
+                "version": entry["version"], "upstream_url": tern_man["url"] + (".sig" if fn.endswith(".sig") else ""),
+                "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                "sha512": hashlib.sha512(data).hexdigest(), "fetched_at": now_iso(),
+                "verification": [{"method": "rsa-sha256-signature-with-pinned-key", "result": "pass",
+                                  "key_spki_sha256": tern_man["key_spki_sha256"]}]})
     for x in entry["assets"]:
         dest = os.path.join(out_dir, x["name"])
         checks = []
-        log(f"downloading {x['url']}")
-        info = download(x["url"], dest, x["expect"].get("size"))
+        log(f"downloading {x['name']}")
+        info = download(asset_url(pconf, entry, x), dest, x["expect"].get("size"))
         exp = x["expect"]
         if exp.get("size") is not None:
             checks.append({"method": "size-vs-vendor", "result": "pass", "source": exp.get("source")})
@@ -1221,6 +1470,12 @@ def cmd_publish(a):
             ok = info["sha256"] == exp["sha256"]
             checks.append({"method": "sha256-vs-vendor", "result": "pass" if ok else "fail",
                            "source": exp.get("source")})
+        if tern_man is not None:
+            signed = tern_man["files"].get(x["name"])
+            ok = bool(signed) and signed["sha256"] == info["sha256"] and signed["size"] == info["size"] \
+                and signed["target"] == x.get("tern_target")
+            checks.append({"method": "signed-build-manifest", "result": "pass" if ok else "fail",
+                           "source": tern_man["url"], "key_spki_sha256": tern_man["key_spki_sha256"]})
         if exp.get("sha512_b64"):
             ok = info["sha512_b64"] == exp["sha512_b64"]
             checks.append({"method": "sha512-vs-electron-updater-feed", "result": "pass" if ok else "fail",
@@ -1317,7 +1572,7 @@ def cmd_publish(a):
             "fetched_at": now_iso(), "fingerprint_key": x["fingerprint_key"],
             "upstream_fingerprint": x.get("fingerprint"), "verification": checks,
             **{k: x[k] for k in ("upstream_tag", "appinstaller_version", "sparkle_build",
-                                 "api_endpoint", "berry_build", "bundle") if k in x},
+                                 "api_endpoint", "berry_build", "bundle", "tern_target", "tern_kind") if k in x},
         })
     for g in gpg_cache.values():
         g.close()
@@ -1337,7 +1592,11 @@ def cmd_publish(a):
             raise MirrorError(f"{pname}: one build maps to several source revisions: {revs}")
         newest = max(revs)
         upstream_revision, build_label = next(iter(revs[newest])), str(newest)
-    if pconf.get("source"):
+    if tern_man is not None:
+        upstream_revision, build_label = tern_man["source_commit"], entry["version"]
+    if tern_man is not None:
+        manifest_assets.append(_tern_source(pconf, entry, tern_man, out_dir))
+    elif pconf.get("source"):
         if pconf["source"].get("mode") == "commit":
             if not upstream_revision:
                 raise MirrorError(f"{pname}: no source revision found in the bundles")
