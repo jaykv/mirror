@@ -6,7 +6,8 @@
     "hermes-assets.nousresearch.com",
     "persistent.oaistatic.com",
     "pkg.strawberry.ai",
-    "build.stencil.so"
+    "build.stencil.so",
+    "dl.stencil.so"
   ],
   "max_asset_bytes": 2147483000,
   "user_agent": "binary-mirror/1.0",
