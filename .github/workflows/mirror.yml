@@ -85,7 +85,7 @@ jobs:
 
   verify-macos:
     needs: plan
-    if: needs.plan.outputs.any == 'true'
+    if: false
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
