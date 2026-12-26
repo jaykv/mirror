@@ -101,7 +101,8 @@ def _request(url, method="GET", headers=None):
     h.update(headers or {})
     req = urllib.request.Request(url, method=method, headers=h)
     last = None
-    for attempt in range(4):
+    attempts = 6
+    for attempt in range(attempts):
         try:
             resp = _OPENER.open(req, timeout=120)
             check_url(resp.geturl())
@@ -112,7 +113,9 @@ def _request(url, method="GET", headers=None):
             last = e
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             last = e
-        time.sleep(2 * (attempt + 1))
+        if attempt + 1 < attempts:
+            # Some vendor hosts time out for minutes at a time; back off 5..60 s.
+            time.sleep(min(60, 5 * 2 ** attempt))
     raise MirrorError(f"request failed after retries: {url}: {last}")
 
 

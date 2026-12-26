@@ -113,6 +113,39 @@ jobs:
           printf '%s' "$PLAN_JSON" > plan.json
           python3 -I src/mirror/mirror.py verify-platform --plan plan.json --platform darwin --work work --out verify.json
 
+  # GitHub's macOS arm64 runners are sometimes not handed out at all (the job is
+  # cancelled after queueing). The checks are architecture-independent (codesign,
+  # notarization ticket, Team ID), so repeat them on an Intel runner in that case.
+  verify-macos-intel:
+    needs: [plan, verify-macos]
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.verify-macos.result != 'success' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.verify.outputs.result }}
+    steps:
+      - name: Fetch this repository at the triggering commit
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git init -q "$RUNNER_TEMP/src" && cd "$RUNNER_TEMP/src"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Verify Apple code signatures and notarization
+        id: verify
+        working-directory: ${{ runner.temp }}
+        env:
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$PLAN_JSON" > plan.json
+          python3 -I src/mirror/mirror.py verify-platform --plan plan.json --platform darwin --work work --out verify.json
+
   verify-windows:
     needs: plan
     if: needs.plan.outputs.any == 'true'
@@ -144,7 +177,7 @@ jobs:
           python -I src/mirror/mirror.py verify-platform --plan plan.json --platform win32 --work work --out verify.json
 
   publish:
-    needs: [plan, verify-macos, verify-windows]
+    needs: [plan, verify-macos, verify-macos-intel, verify-windows]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.any == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -171,7 +204,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRODUCT: ${{ matrix.product }}
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
-          MAC_JSON: ${{ needs.verify-macos.outputs.result }}
+          MAC_JSON: ${{ needs.verify-macos.outputs.result || needs.verify-macos-intel.outputs.result }}
           WIN_JSON: ${{ needs.verify-windows.outputs.result }}
           IN_DRY_RUN: ${{ inputs.dry_run }}
           IN_ACCEPT: ${{ inputs.accept_signer_change }}
