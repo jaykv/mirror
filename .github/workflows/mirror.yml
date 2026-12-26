@@ -83,14 +83,15 @@ jobs:
           if [ "${IN_FORCE:-false}" = "true" ]; then args+=(--force); fi
           python3 -I src/mirror/mirror.py "${args[@]}"
 
+  # The Apple checks (codesign, notarization ticket, Team ID) read signatures and
+  # never run the app, so any Mac will do. Intel runners are used first because
+  # GitHub's arm64 Mac runners are often not handed out at all, and a job that
+  # never starts marks the whole run as failed.
   verify-macos:
     needs: plan
     if: needs.plan.outputs.any == 'true'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
-    # When this runner never starts, verify-macos-intel does the work; don't let
-    # the cancelled job by itself mark the run as failed.
-    continue-on-error: true
     permissions:
       contents: read
     outputs:
@@ -116,13 +117,11 @@ jobs:
           printf '%s' "$PLAN_JSON" > plan.json
           python3 -I src/mirror/mirror.py verify-platform --plan plan.json --platform darwin --work work --out verify.json
 
-  # GitHub's macOS arm64 runners are sometimes not handed out at all (the job is
-  # cancelled after queueing). The checks are architecture-independent (codesign,
-  # notarization ticket, Team ID), so repeat them on an Intel runner in that case.
-  verify-macos-intel:
+  # Fallback when the Intel Mac job did not succeed.
+  verify-macos-arm64:
     needs: [plan, verify-macos]
     if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.verify-macos.result != 'success' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: read
@@ -180,7 +179,7 @@ jobs:
           python -I src/mirror/mirror.py verify-platform --plan plan.json --platform win32 --work work --out verify.json
 
   publish:
-    needs: [plan, verify-macos, verify-macos-intel, verify-windows]
+    needs: [plan, verify-macos, verify-macos-arm64, verify-windows]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.any == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -207,7 +206,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PRODUCT: ${{ matrix.product }}
           PLAN_JSON: ${{ needs.plan.outputs.plan }}
-          MAC_JSON: ${{ needs.verify-macos.outputs.result || needs.verify-macos-intel.outputs.result }}
+          MAC_JSON: ${{ needs.verify-macos.outputs.result || needs.verify-macos-arm64.outputs.result }}
           WIN_JSON: ${{ needs.verify-windows.outputs.result }}
           IN_DRY_RUN: ${{ inputs.dry_run }}
           IN_ACCEPT: ${{ inputs.accept_signer_change }}
