@@ -52,6 +52,12 @@ the commit in `build.json` is usually not on GitHub. Then the archive is
 `manifest.json` marks it `"matches_bundle": false` with the bundle's own commit
 beside it. It is a source snapshot, not proof of what the build was made from.
 
+If the GitHub repo itself cannot be read (the API answers 404, as it has since
+late December 2026), Berry releases are published without a source archive.
+The release notes say so, `manifest.json` carries a `source_unavailable`
+record, and both point to `berry-261223`, the last release with public source.
+Source archives come back on their own once the repo is readable again.
+
 Tern's source archive is `tern-v<version>-source.tar.gz`, a `git archive` of
 the upstream tag `v<version>`, and it is kept only if that tag points at the
 commit the signed build manifest names (`source stencil-hq/tern@<commit>`).

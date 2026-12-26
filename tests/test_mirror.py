@@ -429,5 +429,27 @@ class Tern(unittest.TestCase):
         self.assertEqual(mirror.asset_url(mirror.CONFIG["products"]["hermes"], entry, x), x["url"])
 
 
+class MissingSource(unittest.TestCase):
+    def _gh(self, code, text):
+        return mock.patch.object(mirror, "gh", return_value=subprocess.CompletedProcess(
+            ["gh"], code, stdout="", stderr=text))
+
+    def test_404_means_missing(self):
+        src = mirror.CONFIG["products"]["berry"]["source"]
+        with self._gh(1, "gh: Not Found (HTTP 404)"):
+            self.assertTrue(mirror.source_repo_missing(src))
+        with self._gh(1, "gh: Server Error (HTTP 502)"):
+            self.assertFalse(mirror.source_repo_missing(src))
+        with self._gh(0, ""):
+            self.assertFalse(mirror.source_repo_missing(src))
+        self.assertFalse(mirror.source_repo_missing({"github_repo": "bad name"}))
+
+    def test_record_points_to_last_public_source(self):
+        src = mirror.CONFIG["products"]["berry"]["source"]
+        r = mirror.source_unavailable_record(src, "gone")
+        self.assertEqual(r["last_public_source_release"], "berry-261223")
+        self.assertEqual(len(r["last_public_commit"]), 40)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

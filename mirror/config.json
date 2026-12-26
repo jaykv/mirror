@@ -225,7 +225,11 @@
         "github_repo": "turing-machines/berry",
         "branch": "main",
         "name": "berry",
-        "fallback_to_branch_head": true
+        "fallback_to_branch_head": true,
+        "when_unavailable": {
+          "last_public_source_release": "berry-261223",
+          "last_public_commit": "3d36ae452a9237c2beef1bfc4ff50f5b07c663d7"
+        }
       }
     },
     "tern": {

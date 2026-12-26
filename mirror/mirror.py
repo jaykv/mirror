@@ -987,7 +987,8 @@ def cmd_plan(a):
             entry["tag"] = next_tag(p["tag_prefix"], releases, date)
             log(f"{name}: new upstream version {res['version']} -> {entry['tag']}")
         elif p.get("source") and prev and prev.get("upstream_version") == res["version"] \
-                and not any(x.get("kind") == "source" for x in prev.get("assets", [])):
+                and not any(x.get("kind") == "source" for x in prev.get("assets", [])) \
+                and not prev.get("source_unavailable"):
             entry["status"] = "backfill-source"
             entry["tag"] = prev["tag"]
             log(f"{name}: {res['version']} already mirrored in {prev['tag']}; adding its source archive")
@@ -1284,6 +1285,23 @@ def build_source_archive(src, upstream_tag, version, out_dir):
         "verification": [{"method": "git-tag-matches-remote-commit", "result": "pass",
                           "commit": commit, "note": "built with git archive from the upstream tag"}],
     }
+
+
+def source_repo_missing(src):
+    """True when the upstream source repo can no longer be read (made private or
+    deleted). Other errors (rate limits, outages) return False so they still fail."""
+    gh_repo = src.get("github_repo", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", gh_repo):
+        return False
+    p = gh(["api", f"repos/{gh_repo}"], check=False)
+    return p.returncode != 0 and "HTTP 404" in ((p.stderr or "") + (p.stdout or ""))
+
+
+def source_unavailable_record(src, reason):
+    last = src.get("when_unavailable") or {}
+    return {"github_repo": src.get("github_repo"), "checked_at": now_iso(), "reason": reason,
+            "last_public_source_release": last.get("last_public_source_release"),
+            "last_public_commit": last.get("last_public_commit")}
 
 
 def build_source_archive_commit(src, commit, label, out_dir):
@@ -1597,16 +1615,26 @@ def cmd_publish(a):
         upstream_revision, build_label = next(iter(revs[newest])), str(newest)
     if tern_man is not None:
         upstream_revision, build_label = tern_man["source_commit"], entry["version"]
+    source_unavailable = None
     if tern_man is not None:
         manifest_assets.append(_tern_source(pconf, entry, tern_man, out_dir))
     elif pconf.get("source"):
         if pconf["source"].get("mode") == "commit":
             if not upstream_revision:
                 raise MirrorError(f"{pname}: no source revision found in the bundles")
-            src = build_source_archive_commit(pconf["source"], upstream_revision, build_label, out_dir)
+            try:
+                src = build_source_archive_commit(pconf["source"], upstream_revision, build_label, out_dir)
+            except MirrorError as e:
+                if not (pconf["source"].get("when_unavailable") and source_repo_missing(pconf["source"])):
+                    raise
+                log(f"{pname}: source repo {pconf['source']['github_repo']} is not readable ({e}); "
+                    "publishing without a source archive")
+                src = None
+                source_unavailable = source_unavailable_record(pconf["source"], "upstream source repo not found")
         else:
             src = build_source_archive(pconf["source"], entry.get("upstream_tag"), entry.get("version"), out_dir)
-        manifest_assets.append(src)
+        if src:
+            manifest_assets.append(src)
 
     run_url = None
     if os.environ.get("GITHUB_RUN_ID"):
@@ -1619,6 +1647,7 @@ def cmd_publish(a):
         **({"upstream_revision": upstream_revision, "upstream_build_label": build_label} if upstream_revision else {}),
         "created_at": now_iso(), "workflow_run": run_url, "previous_tag": entry.get("previous_tag"),
         "changed_keys": entry.get("changed_keys"), "pins": pins, "assets": manifest_assets,
+        **({"source_unavailable": source_unavailable} if source_unavailable else {}),
     }
     files = sorted(os.listdir(out_dir))
     with open(os.path.join(out_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
@@ -1638,6 +1667,15 @@ def cmd_publish(a):
         ok = ", ".join(c["method"] for c in m["verification"] if c["result"] == "pass")
         notes.append(f"| `{m['name']}` | {m['platform']}-{m['arch']} | {m['version'] or ''} | "
                      f"`{m['sha256'][:16]}…` | {ok or 'none available'} |")
+    if source_unavailable:
+        su = source_unavailable
+        line = (f"No source archive: the upstream repo `{su['github_repo']}` could not be read when this "
+                "release was made.")
+        if su.get("last_public_source_release"):
+            line += (f" The last public source mirrored here is in `{su['last_public_source_release']}`"
+                     + (f" (commit `{su['last_public_commit'][:12]}`)" if su.get("last_public_commit") else "")
+                     + "; it is not proven to match this build.")
+        notes += ["", line]
     notes += ["", "Full hashes are in `SHA256SUMS`; sources, hashes and signature results in `manifest.json`."]
     notes.append(f"{VERSION_MARKER}{entry['version']} -->")
     if run_url:
