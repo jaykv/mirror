@@ -336,12 +336,16 @@ class Tern(unittest.TestCase):
              ("windows", "x86_64", "installer", "Tern-1.0.1-windows-x86_64-setup.exe"),
              ("macos", "arm64", "archive", "Tern-1.0.1-macos-arm64.zip"),
              ("macos", "arm64", "installer", "Tern-1.0.1-macos-arm64.dmg"),
+             ("web", "wasm32", "web", "stencil_tern_web.js"),
+             ("web", "wasm32", "web", "stencil_tern_web_bg.wasm"),
              ("web", "wasm32", "web", "tern-build-manifest.txt")]
 
     def _manifest(self, extra=b"", files=None):
         lines = [b"product tern", b"version 1.0.1", b"channel stable", b"source stencil-hq/tern@" + b"a" * 40]
         for i, (pl, ar, kind, name) in enumerate(files if files is not None else self.FILES):
-            if kind in ("archive", "installer", "symbols"):
+            if kind in ("archive", "installer", "symbols") or (
+                kind == "web" and name != "tern-build-manifest.txt"
+            ):
                 lines.append(f"file {i:064x} {1000 + i} {pl}-{ar} {name}".encode())
         lines.append(b"tree " + b"b" * 64 + b" linux-x86_64")
         return b"\n".join(lines) + b"\n" + extra
@@ -400,6 +404,94 @@ class Tern(unittest.TestCase):
         m = self._manifest(files=[f for f in self.FILES if not f[3].endswith(".dmg")])
         with self._net(m, self._sign(m)), self.assertRaises(mirror.MirrorError):
             mirror.resolve_tern(self.P)
+        m_no_wasm = self._manifest(files=[f for f in self.FILES if f[3] != "stencil_tern_web_bg.wasm"])
+        with self._net(m_no_wasm, self._sign(m_no_wasm)), self.assertRaises(mirror.MirrorError):
+            mirror.resolve_tern(self.P)
+
+    def test_build_web_client_bundle_and_checksums(self):
+        import io
+        import tarfile
+
+        js_bytes = b"export default async function init(){}\n"
+        wasm_bytes = b"\x00asm\x01\x00\x00\x00"
+        js_sha = hashlib.sha256(js_bytes).hexdigest()
+        wasm_sha = hashlib.sha256(wasm_bytes).hexdigest()
+        raw_man = (
+            f"product tern\nversion 1.0.1\nchannel stable\nsource stencil-hq/tern@{'a' * 40}\n"
+            f"file {js_sha} {len(js_bytes)} web-wasm32 stencil_tern_web.js\n"
+            f"file {wasm_sha} {len(wasm_bytes)} web-wasm32 stencil_tern_web_bg.wasm\n"
+        ).encode()
+        raw_sig = self._sign(raw_man)
+        man = mirror.parse_tern_manifest(raw_man)
+        man.update({
+            "raw": raw_man, "raw_sig": raw_sig,
+            "url": "https://build.stencil.so/web/tern/1.0.1/tern-build-manifest.txt",
+            "key_spki_sha256": self.P["release_key_spki_sha256"][0],
+        })
+
+        work = tempfile.mkdtemp()
+        try:
+            src_tar = os.path.join(work, "tern-v1.0.1-source.tar.gz")
+            shell_payloads = {
+                "app/tern-web/index.html": b"<!doctype html><title>Tern</title>\n",
+                "app/tern-web/manifest.webmanifest": b'{"name":"Tern"}\n',
+                "app/tern-web/bootstrap.js": b"export function bootstrap(){}\n",
+                "app/tern-web/bootstrap.json": b"{}\n",
+                "app/tern/assets/icon/web/favicon.svg": b"<svg/>\n",
+                "app/tern/assets/icon/web/icon-192.png": b"\x89PNG\r\n\x1a\n",
+            }
+            with tarfile.open(src_tar, "w:gz") as tf:
+                for rel, data in shell_payloads.items():
+                    ti = tarfile.TarInfo(f"tern-v1.0.1/{rel}")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+
+            web_files = {
+                "https://build.stencil.so/web/tern/1.0.1/stencil_tern_web.js": js_bytes,
+                "https://build.stencil.so/web/tern/1.0.1/stencil_tern_web_bg.wasm": wasm_bytes,
+            }
+
+            def fake_download(url, dest, expect_size=None):
+                mirror.check_url(url)
+                data = web_files[url]
+                if expect_size is not None and len(data) != expect_size:
+                    raise mirror.MirrorError("size mismatch")
+                with open(dest, "wb") as f:
+                    f.write(data)
+                return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                        "sha512": hashlib.sha512(data).hexdigest(), "final_url": url}
+
+            out_dir = os.path.join(work, "out")
+            os.makedirs(out_dir)
+            with mock.patch.object(mirror, "download", fake_download):
+                added = mirror.build_tern_web_client(self.P, "1.0.1", man, src_tar, out_dir)
+            self.assertEqual([a["name"] for a in added], ["tern-web-1.0.1.tar.gz", "SHA256SUMS.txt"])
+            tar_path = os.path.join(out_dir, "tern-web-1.0.1.tar.gz")
+            sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+            with tarfile.open(tar_path, "r:gz") as tf:
+                members = {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
+            self.assertEqual(members["tern-web-1.0.1/tern-build-manifest.txt"], raw_man)
+            self.assertEqual(members["tern-web-1.0.1/tern-build-manifest.txt.sig"], raw_sig)
+            self.assertEqual(members["tern-web-1.0.1/pkg/stencil_tern_web.js"], js_bytes)
+            self.assertEqual(members["tern-web-1.0.1/pkg/stencil_tern_web_bg.wasm"], wasm_bytes)
+            self.assertEqual(members["tern-web-1.0.1/index.html"], shell_payloads["app/tern-web/index.html"])
+            self.assertEqual(members["tern-web-1.0.1/favicon.svg"], shell_payloads["app/tern/assets/icon/web/favicon.svg"])
+            # Check SHA256SUMS.txt covers tarball + every extracted file
+            with tarfile.open(tar_path, "r:gz") as tf:
+                tf.extractall(out_dir, filter="data")
+            with open(sums_path, encoding="utf-8") as sf:
+                lines = sf.read().splitlines()
+            for line in lines:
+                want_sha, rel = line.split("  ", 1)
+                with open(os.path.join(out_dir, rel), "rb") as ef:
+                    got_sha = hashlib.sha256(ef.read()).hexdigest()
+                self.assertEqual(got_sha, want_sha, f"mismatch for {rel}")
+            # Tampered wasm fails closed
+            web_files["https://build.stencil.so/web/tern/1.0.1/stencil_tern_web_bg.wasm"] = b"\x00asm\x01\x00\x00\x01"
+            with mock.patch.object(mirror, "download", fake_download), self.assertRaises(mirror.MirrorError):
+                mirror.build_tern_web_client(self.P, "1.0.1", man, src_tar, out_dir)
+        finally:
+            shutil.rmtree(work)
 
     def test_parse_rejects(self):
         good = self._manifest()

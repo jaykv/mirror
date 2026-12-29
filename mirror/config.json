@@ -259,6 +259,20 @@
         "archive",
         "installer"
       ],
+      "web_client": {
+        "target": "web-wasm32",
+        "pkg_files": [
+          "stencil_tern_web.js",
+          "stencil_tern_web_bg.wasm"
+        ],
+        "shell_files": [
+          "app/tern-web/index.html",
+          "app/tern-web/manifest.webmanifest",
+          "app/tern-web/bootstrap.js",
+          "app/tern-web/bootstrap.json",
+          "app/tern/assets/icon/web/"
+        ]
+      },
       "release_keys": [
         "-----BEGIN PUBLIC KEY-----\nMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA2TicY6aI2WCeyXRkWzQi\nGpiMU4R7kFR0bF2oj1zlZaG8zlftHHxmlAuJix+AUsalrkBKrJhmsjI3nr1c9aWb\nvVhDJsiSh7z9u3BEoiGjgqFOp9XwkcCjKeG8MkkoMlWXLEsAk0XqeI3U+7j1CU+0\nnKabtTHUM1yF/gh2MAOW1p/4Gi1JH+GaB+RR6u0WfxRDxvdNNlgeZ6GW/xGDn/9N\neEzFcf6ZH40E4NYrlxDsQrxJvX3Q6pwA47MH1k0cbzOMWp5JK/UC6wDDPtZoCgkS\nKM3+qMdfOJS5J0CoALTRm4caW5iecqPB/CA+aTY+MM9iRGvcWbWndcUZnMr9Ux+1\nK94E5/tVkTnCsPUwaYHEpB2tsXjfqLldV4XTeEzI1RXt0xf7cgdmDOyvze49ub6Q\nDpC9u9oPwOa+sAeydeYpBuFPC9PL53xMtmrsfYCTo0OgJJaDdNxM1tLPf4BPxGoQ\nc6riTAkyoC9llu8ohDNiAp5oZsvM+cAk/3QK/ZsLUD97AgMBAAE=\n-----END PUBLIC KEY-----\n"
       ],

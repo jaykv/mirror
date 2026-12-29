@@ -55,6 +55,7 @@ jobs:
       plan: ${{ steps.plan.outputs.plan }}
       products: ${{ steps.plan.outputs.products }}
       any: ${{ steps.plan.outputs.any }}
+      verify_platform: ${{ steps.plan.outputs.verify_platform }}
       errors: ${{ steps.plan.outputs.errors }}
     steps:
       - name: Fetch this repository at the triggering commit
@@ -89,7 +90,7 @@ jobs:
   # never starts marks the whole run as failed.
   verify-macos:
     needs: plan
-    if: needs.plan.outputs.any == 'true'
+    if: needs.plan.outputs.verify_platform == 'true'
     runs-on: macos-15-intel
     timeout-minutes: 120
     permissions:
@@ -120,7 +121,7 @@ jobs:
   # Fallback when the Intel Mac job did not succeed.
   verify-macos-arm64:
     needs: [plan, verify-macos]
-    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.verify-macos.result != 'success' }}
+    if: ${{ !cancelled() && needs.plan.outputs.verify_platform == 'true' && needs.verify-macos.result != 'success' }}
     runs-on: macos-15
     timeout-minutes: 120
     permissions:
@@ -150,7 +151,7 @@ jobs:
 
   verify-windows:
     needs: plan
-    if: needs.plan.outputs.any == 'true'
+    if: needs.plan.outputs.verify_platform == 'true'
     runs-on: windows-2025
     timeout-minutes: 120
     permissions:
