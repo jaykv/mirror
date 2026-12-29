@@ -22,7 +22,9 @@ published once every asset is uploaded.
 
 import argparse
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -840,6 +842,13 @@ def resolve_tern(p):
     missing = targets - seen
     if missing:
         raise MirrorError(f"tern {version} has no files for {sorted(missing)}")
+    wc = p.get("web_client")
+    if wc:
+        wtarget = wc["target"]
+        for name in wc["pkg_files"]:
+            signed = man["files"].get(name)
+            if not signed or signed["target"] != wtarget:
+                raise MirrorError(f"{name} is not in the signed manifest for {wtarget}")
     return {"version": version, "upstream_tag": f"v{version}", "assets": assets,
             "tern_manifest": {k: man[k] for k in ("url", "sha256", "sig_sha256", "source_commit",
                                                     "source_repo", "key_spki_sha256", "channel")},
@@ -992,11 +1001,22 @@ def cmd_plan(a):
             entry["status"] = "backfill-source"
             entry["tag"] = prev["tag"]
             log(f"{name}: {res['version']} already mirrored in {prev['tag']}; adding its source archive")
+        elif p.get("web_client") and prev and prev.get("upstream_version") == res["version"] \
+                and not any(x.get("kind") == "web-client" for x in prev.get("assets", [])):
+            entry["status"] = "backfill-web"
+            entry["tag"] = prev["tag"]
+            log(f"{name}: {res['version']} already mirrored in {prev['tag']}; adding its web client bundle")
         else:
             entry["status"] = "unchanged"
             log(f"{name}: version {res['version']} already mirrored ({entry['previous_tag']}); no release")
     to_publish = [k for k, v in plan["products"].items()
-                  if v.get("status") in ("publish", "backfill-source")]
+                  if v.get("status") in ("publish", "backfill-source", "backfill-web")]
+    need_plat_verify = any(
+        plan["products"][k].get("status") == "publish"
+        and any(x.get("platform") in ("darwin", "win32") and x.get("platform_verify", True)
+                for x in plan["products"][k].get("assets", []))
+        for k in to_publish
+    )
     plan["publish"] = to_publish
     plan["errors"] = errors
     with open(a.out, "w", encoding="utf-8") as f:
@@ -1008,6 +1028,7 @@ def cmd_plan(a):
             f.write(f"plan<<{delim}\n{json.dumps(plan, separators=(',', ':'))}\n{delim}\n")
             f.write(f"products={json.dumps(to_publish)}\n")
             f.write(f"any={'true' if to_publish else 'false'}\n")
+            f.write(f"verify_platform={'true' if need_plat_verify else 'false'}\n")
             f.write(f"errors={'true' if errors else 'false'}\n")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -1392,6 +1413,231 @@ def _tern_source(pconf, entry, man, out_dir):
     return src
 
 
+def _extract_tern_shell_files(source_tarball, shell_specs):
+    """Extract Tern's web shell files (index.html, bootstrap, manifest, icons) from the
+    verified source archive. Each spec is either a repo-relative file path or a directory
+    path ending with '/' (taking every regular file directly inside that directory)."""
+    exact = [s for s in shell_specs if not s.endswith("/")]
+    dirs = [s for s in shell_specs if s.endswith("/")]
+    found_exact = {}
+    found_dirs = {d: {} for d in dirs}
+    with tarfile.open(source_tarball, "r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile():
+                continue
+            raw = m.name[2:] if m.name.startswith("./") else m.name
+            if "/" not in raw:
+                continue
+            rel = raw.split("/", 1)[1]
+            if rel in exact:
+                if rel in found_exact:
+                    raise MirrorError(f"tern source archive lists {rel} twice")
+                f = tf.extractfile(m)
+                if f is None:
+                    raise MirrorError(f"cannot read {rel} from tern source archive")
+                found_exact[rel] = f.read()
+                continue
+            for d in dirs:
+                if rel.startswith(d):
+                    rest = rel[len(d):]
+                    if not rest or "/" in rest:
+                        continue
+                    if rest in found_dirs[d]:
+                        raise MirrorError(f"tern source archive lists {rel} twice")
+                    f = tf.extractfile(m)
+                    if f is None:
+                        raise MirrorError(f"cannot read {rel} from tern source archive")
+                    found_dirs[d][rest] = f.read()
+    missing = [s for s in exact if s not in found_exact]
+    if missing:
+        raise MirrorError(f"tern source archive is missing web shell files: {missing}")
+    empty_dirs = [d for d in dirs if not found_dirs[d]]
+    if empty_dirs:
+        raise MirrorError(f"tern source archive has no web shell files under: {empty_dirs}")
+    out = {}
+    for rel, data in found_exact.items():
+        base = os.path.basename(rel)
+        if base in out:
+            raise MirrorError(f"duplicate web shell filename {base}")
+        out[base] = data
+    for d in dirs:
+        for base, data in sorted(found_dirs[d].items()):
+            if base in out:
+                raise MirrorError(f"duplicate web shell filename {base}")
+            out[base] = data
+    return out
+
+
+def build_tern_web_client(pconf, version, tern_man, source_tarball, out_dir):
+    """Build byte-exact tern-web-<version>.tar.gz and SHA256SUMS.txt for offline
+    `tern web serve --assets DIR`."""
+    if not TERN_VERSION_RE.fullmatch(version or ""):
+        raise MirrorError(f"bad tern version {version!r}")
+    wc = pconf["web_client"]
+    wtarget = wc["target"]
+    base_url = f"{pconf['origin'].rstrip('/')}/web/{pconf['product']}/{version}"
+    pkg_dir = f"tern-web-{version}"
+    tar_name = f"{pkg_dir}.tar.gz"
+    sums_name = "SHA256SUMS.txt"
+
+    shell = _extract_tern_shell_files(source_tarball, wc["shell_files"])
+    reserved = {"tern-build-manifest.txt", "tern-build-manifest.txt.sig", "pkg"}
+    if any(k in reserved for k in shell):
+        raise MirrorError(f"web shell file collides with reserved name: {sorted(reserved & set(shell))}")
+
+    work = tempfile.mkdtemp(prefix="mirror-tern-web-")
+    try:
+        # entries maps relative path inside tern-web-<version>/ to (size, sha256, bytes_or_path)
+        entries = {}
+        entries["tern-build-manifest.txt"] = (
+            len(tern_man["raw"]), hashlib.sha256(tern_man["raw"]).hexdigest(), tern_man["raw"])
+        entries["tern-build-manifest.txt.sig"] = (
+            len(tern_man["raw_sig"]), hashlib.sha256(tern_man["raw_sig"]).hexdigest(), tern_man["raw_sig"])
+        for fn, data in shell.items():
+            entries[fn] = (len(data), hashlib.sha256(data).hexdigest(), data)
+
+        pkg_checks = []
+        for fn in wc["pkg_files"]:
+            signed = tern_man["files"].get(fn)
+            if not signed or signed["target"] != wtarget:
+                raise MirrorError(f"{fn} is not in the signed manifest for {wtarget}")
+            url = check_url(f"{base_url}/{fn}")
+            tmp_path = os.path.join(work, fn)
+            log(f"downloading {fn} (tern web client)")
+            info = download(url, tmp_path, signed["size"])
+            if info["sha256"] != signed["sha256"] or info["size"] != signed["size"]:
+                raise MirrorError(f"{fn}: sha256/size does not match signed manifest")
+            entries[f"pkg/{fn}"] = (info["size"], info["sha256"], tmp_path)
+            pkg_checks.append({"file": f"pkg/{fn}", "sha256": info["sha256"], "size": info["size"]})
+
+        tar_path = os.path.join(out_dir, tar_name)
+        with open(tar_path, "wb") as raw_f:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz:
+                with tarfile.open(fileobj=gz, mode="w") as tf:
+                    for dname in (pkg_dir, f"{pkg_dir}/pkg"):
+                        di = tarfile.TarInfo(dname)
+                        di.type = tarfile.DIRTYPE
+                        di.mode = 0o755
+                        di.uid = di.gid = 0
+                        di.uname = di.gname = ""
+                        di.mtime = 0
+                        tf.addfile(di)
+                    for rel in sorted(entries):
+                        size, _sha, payload = entries[rel]
+                        ti = tarfile.TarInfo(f"{pkg_dir}/{rel}")
+                        ti.mode = 0o644
+                        ti.uid = ti.gid = 0
+                        ti.uname = ti.gname = ""
+                        ti.mtime = 0
+                        ti.size = size
+                        if isinstance(payload, bytes):
+                            tf.addfile(ti, io.BytesIO(payload))
+                        else:
+                            with open(payload, "rb") as pf:
+                                tf.addfile(ti, pf)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    h256, h512 = hashlib.sha256(), hashlib.sha512()
+    with open(tar_path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h256.update(b)
+            h512.update(b)
+    tar_sha256 = h256.hexdigest()
+    tar_sha512 = h512.hexdigest()
+    tar_size = os.path.getsize(tar_path)
+
+    sums_lines = [f"{tar_sha256}  {tar_name}"]
+    for rel in sorted(entries):
+        sums_lines.append(f"{entries[rel][1]}  {pkg_dir}/{rel}")
+    sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
+    sums_path = os.path.join(out_dir, sums_name)
+    with open(sums_path, "wb") as f:
+        f.write(sums_bytes)
+
+    fetched = now_iso()
+    web_asset = {
+        "key": "web-client", "name": tar_name, "platform": "web", "arch": "wasm32",
+        "kind": "web-client", "version": version, "upstream_url": f"{base_url}/",
+        "size": tar_size, "sha256": tar_sha256, "sha512": tar_sha512,
+        "fetched_at": fetched, "fingerprint_key": {"sha256": tar_sha256},
+        "tern_target": wtarget, "tern_kind": "web-client",
+        "contents": {f"{pkg_dir}/{rel}": {"size": entries[rel][0], "sha256": entries[rel][1]}
+                     for rel in sorted(entries)},
+        "verification": [
+            {"method": "signed-build-manifest", "result": "pass", "source": tern_man["url"],
+             "key_spki_sha256": tern_man["key_spki_sha256"], "pkg_files": pkg_checks},
+            {"method": "commit-matches-signed-manifest", "result": "pass",
+             "commit": tern_man["source_commit"],
+             "note": "shell files extracted from the source archive matching the signed manifest commit"},
+        ],
+    }
+    sums_asset = {
+        "key": "web-client-checksums", "name": sums_name, "platform": "web", "arch": "wasm32",
+        "kind": "web-client-checksums", "version": version, "upstream_url": f"{base_url}/",
+        "size": len(sums_bytes), "sha256": hashlib.sha256(sums_bytes).hexdigest(),
+        "sha512": hashlib.sha512(sums_bytes).hexdigest(), "fetched_at": fetched,
+        "verification": [{"method": "signed-build-manifest", "result": "pass",
+                          "note": "SHA-256 sums for the verified tern-web tarball and every file inside it"}],
+    }
+    return [web_asset, sums_asset]
+
+
+def _backfill_tern_web(a, plan, entry, pconf):
+    repo, tag = plan["repo"], entry["tag"]
+    version = entry["version"]
+    d = os.path.join(a.work, tag + "-backfill-web")
+    os.makedirs(d, exist_ok=True)
+    gh(["release", "download", tag, "-R", repo, "-p", "manifest.json", "-p", "SHA256SUMS", "-D", d, "--clobber"])
+    with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    if any(x.get("kind") == "web-client" for x in manifest["assets"]):
+        log(f"{tag} already has a web client bundle")
+        return 0
+    if manifest.get("upstream_version") != version:
+        raise MirrorError(f"{tag}: manifest version is {manifest.get('upstream_version')!r}, not {version!r}")
+    tern_man = fetch_tern_manifest(pconf, version)
+    if tern_man["sha256"] != entry["tern_manifest"]["sha256"]:
+        raise MirrorError(f"{tag}: signed manifest changed since the plan; run again")
+    prev_sm = next((x for x in manifest["assets"] if x.get("kind") == "signed-manifest"), None)
+    if prev_sm and prev_sm.get("sha256") != tern_man["sha256"]:
+        raise MirrorError(f"{tag}: upstream signed manifest differs from the one originally mirrored")
+    src_rec = next((x for x in manifest["assets"] if x.get("kind") == "source"), None)
+    src_tmp = tempfile.mkdtemp(prefix="mirror-tern-web-src-")
+    try:
+        if src_rec:
+            gh(["release", "download", tag, "-R", repo, "-p", src_rec["name"], "-D", src_tmp, "--clobber"])
+            src_path = os.path.join(src_tmp, src_rec["name"])
+            h = hashlib.sha256()
+            with open(src_path, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    h.update(b)
+            if h.hexdigest() != src_rec["sha256"]:
+                raise MirrorError(f"{tag}: downloaded {src_rec['name']} does not match manifest.json sha256")
+        else:
+            src_built = _tern_source(pconf, entry, tern_man, src_tmp)
+            src_path = os.path.join(src_tmp, src_built["name"])
+        added = build_tern_web_client(pconf, version, tern_man, src_path, d)
+    finally:
+        shutil.rmtree(src_tmp, ignore_errors=True)
+    manifest["assets"].extend(added)
+    manifest["web_client_added_at"] = now_iso()
+    with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    with open(os.path.join(d, "SHA256SUMS"), "a", encoding="utf-8") as f:
+        for item in added:
+            f.write(f"{item['sha256']}  {item['name']}\n")
+    if a.dry_run:
+        log(f"dry run: would add {[x['name'] for x in added]} to {tag} (artifacts in {d})")
+        return 0
+    for item in added:
+        gh(["release", "upload", tag, "-R", repo, os.path.join(d, item["name"])])
+    gh(["release", "upload", tag, "-R", repo, "--clobber",
+        os.path.join(d, "SHA256SUMS"), os.path.join(d, "manifest.json")])
+    log(f"added {[x['name'] for x in added]} to {tag}")
+    return 0
+
+
 def _backfill_source(a, plan, entry, pconf):
     repo, tag = plan["repo"], entry["tag"]
     d = os.path.join(a.work, tag + "-backfill")
@@ -1443,6 +1689,8 @@ def cmd_publish(a):
     pconf = CONFIG["products"][pname]
     if entry.get("status") == "backfill-source":
         return _backfill_source(a, plan, entry, pconf)
+    if entry.get("status") == "backfill-web":
+        return _backfill_tern_web(a, plan, entry, pconf)
     if entry.get("status") != "publish":
         log(f"{pname}: nothing to publish ({entry.get('status')})")
         return 0
@@ -1617,7 +1865,11 @@ def cmd_publish(a):
         upstream_revision, build_label = tern_man["source_commit"], entry["version"]
     source_unavailable = None
     if tern_man is not None:
-        manifest_assets.append(_tern_source(pconf, entry, tern_man, out_dir))
+        src = _tern_source(pconf, entry, tern_man, out_dir)
+        manifest_assets.append(src)
+        if pconf.get("web_client"):
+            manifest_assets.extend(build_tern_web_client(
+                pconf, entry["version"], tern_man, os.path.join(out_dir, src["name"]), out_dir))
     elif pconf.get("source"):
         if pconf["source"].get("mode") == "commit":
             if not upstream_revision:
